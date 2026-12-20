@@ -1,0 +1,200 @@
+# cuntrubo
+
+基于 [sing-box](https://sing-box.sagernet.org/) 引擎的简易代理客户端，提供 Windows 桌面版（Wails）与 Linux 命令行版。
+
+- **桌面版**：Wails v2 + Vue 3，支持 Windows（WebView2）；界面内管理节点、订阅、模式、系统代理、日志、流量
+- **CLI 版**：单文件二进制，支持 Linux / Windows，前台或后台（daemon）运行，带控制端口实现热切换
+- **协议**：VLESS（Reality / Vision / WS / gRPC / HTTP）、VMess、Trojan、Shadowsocks、Hysteria2、TUIC、AnyTLS
+- **订阅**：base64 链接列表（v2rayN 风格）、Clash YAML 订阅、单条分享链接
+- **分流**：规则模式（国内域名 + 私有地址直连，其余走节点）/ 全局 / 直连，直连域名可自定义
+- **测速**：全部节点并发测延迟 + 下行速度（结果持久化到 `results.json`）
+- **节点管理**：隐藏失效节点、按速度/延迟排序、自动切换最佳节点（定时巡检）
+
+## 目录结构
+
+```
+├── main.go / app.go            桌面端入口与暴露给前端的绑定
+├── sysproxy_{windows,linux}.go 系统代理设置（注册表 / gsettings）
+├── open_{windows,linux}.go     打开数据目录
+├── internal/engine/            核心：配置生成、引擎生命周期、存储、解析、订阅
+├── cmd/cuntrubo-cli/           CLI 入口、daemon 与控制端口
+├── frontend/                   Vue 3 界面
+├── build/                      Wails 构建资源
+├── packaging/                  Linux 打包辅助（systemd 服务）
+└── bin/                        预编译产物（见下）
+```
+
+## 一、CLI 版（Linux / Windows）
+
+### 预编译产物
+
+| 文件 | 平台 |
+| --- | --- |
+| `bin/cuntrubo-cli-linux-amd64` | Linux x86_64（静态链接，无依赖） |
+| `bin/cuntrubo-cli-linux-arm64` | Linux ARM64（静态链接） |
+| `bin/cuntrubo-cli.exe` | Windows x64 |
+
+### 快速开始
+
+```bash
+chmod +x cuntrubo-cli-linux-amd64
+
+# 导入订阅（base64 链接 / Clash YAML）或单条链接
+./cuntrubo-cli-linux-amd64 sub "https://example.com/subscribe?token=xxx"
+./cuntrubo-cli-linux-amd64 add "vless://uuid@host:443?security=reality&sni=example.com&pbk=...&sid=...&type=tcp#节点名"
+
+# 选节点（序号 / ID / 名称均可）
+./cuntrubo-cli-linux-amd64 list
+./cuntrubo-cli-linux-amd64 select 1
+
+# 启动代理（默认 127.0.0.1:7890，HTTP + SOCKS5 混合端口）
+./cuntrubo-cli-linux-amd64 run            # 前台
+./cuntrubo-cli-linux-amd64 run -d         # 后台（日志在 数据目录/daemon.log）
+
+./cuntrubo-cli-linux-amd64 status
+./cuntrubo-cli-linux-amd64 delay          # 全部节点测速
+./cuntrubo-cli-linux-amd64 stop
+
+# 让终端走代理
+export http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890
+# 或测试
+curl -x http://127.0.0.1:7890 -sI https://www.google.com | head -1
+```
+
+### 常用命令
+
+```
+cuntrubo-cli [run]                     启动代理（前台，Ctrl+C 退出）
+cuntrubo-cli run -d                    后台运行（daemon）
+cuntrubo-cli stop                      停止后台代理
+cuntrubo-cli status                    查看状态（流量 / 节点 / 模式）
+
+cuntrubo-cli add <链接>                从分享链接添加节点（重复自动跳过）
+cuntrubo-cli sub <订阅URL> [名称]      从订阅地址导入节点
+cuntrubo-cli subfile <文件> [名称]     从本地文件导入订阅
+cuntrubo-cli list [-a]                 列出节点（-a 显示 ID / SNI / 路径等）
+cuntrubo-cli list --sort speed|delay   按速度/延迟排序
+cuntrubo-cli list --hide-invalid       隐藏测速失效的节点
+cuntrubo-cli select <序号|ID|名称>     选择节点（运行中热切换，不重启）
+cuntrubo-cli remove <序号|ID|名称>     删除节点
+cuntrubo-cli delay [序号|ID]           延迟测试（运行中走控制端口，未运行则临时起引擎）
+cuntrubo-cli speedtest [序号|ID]       延迟 + 下行速度测速（输出按速度排行的列表）
+cuntrubo-cli autoswitch [on|off] [分钟] 自动切换最佳节点（定时巡检）
+
+cuntrubo-cli mode [rule|global|direct] 查看/切换路由模式（运行中会重启 daemon）
+cuntrubo-cli listen [addr]             查看/设置混合代理监听地址（运行中重启）
+cuntrubo-cli direct [add|remove|reset] 查看/维护规则模式的直连域名后缀
+cuntrubo-cli config                    打印生成的 sing-box 配置（脱敏）
+cuntrubo-cli test                      本地自测：监听地址 + 配置校验 + 运行状态
+cuntrubo-cli version                   版本
+```
+
+全局选项：`-d, --data-dir <目录>`，默认 `~/.config/cuntrubo`（或环境变量 `CUNTRUBO_HOME`）。
+
+### 作为 systemd 服务运行（Linux）
+
+```bash
+sudo install -m 755 cuntrubo-cli-linux-amd64 /usr/local/bin/cuntrubo-cli
+sudo useradd -r -s /usr/sbin/nologin cuntrubo || true
+sudo mkdir -p /etc/cuntrubo && sudo chown -R cuntrubo:cuntrubo /etc/cuntrubo
+# 先以 root 导入一次订阅到 /etc/cuntrubo，便于生成配置
+sudo -u cuntrubo /usr/local/bin/cuntrubo-cli -d /etc/cuntrubo sub "https://…"
+sudo cp packaging/cuntrubo.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cuntrubo
+sudo journalctl -u cuntrubo -f
+```
+
+`packaging/cuntrubo.service` 已按 `CUNTRUBO_HOME=/etc/cuntrubo`、`Type=simple`（前台 `run`）写好；如需带控制端口热切换，用 `run` 即可（后台 `run -d` 与 systemd 二选一）。
+
+### 环境变量
+
+| 变量 | 说明 |
+| --- | --- |
+| `CUNTRUBO_HOME` | 数据目录（`profiles.json`、`settings.json`、`cache.db`、`daemon.log`、`control.addr`） |
+| `http_proxy` / `https_proxy` | 设为 `http://127.0.0.1:7890` 让终端程序走代理 |
+
+## 二、Windows 桌面版
+
+### 预编译产物
+
+`build/bin/cuntrubo.exe`（Windows x64，内嵌前端与 sing-box 引擎，约 40 MB）。
+
+### 功能
+
+- **顶栏**：运行状态、实时上/下行速率、连接数、启动/停止、查看配置
+- **节点页**：节点列表（类型标签、TLS/Reality/传输层标记、订阅来源、延迟与速度）、点击选中即热切换、单节点/全部测速、编辑/删除、手动添加节点（各协议完整表单）、模式下拉（规则/全局/直连）
+  - **排序**：默认顺序 / 按速度（快→慢）/ 按延迟（低→高）
+  - **隐藏失效节点**：隐藏测速失败的节点（可一键显示全部）
+  - **自动切换最佳节点**：开启后每 10 分钟（间隔可配）巡检一次，自动切到速度/延迟最优的节点
+  - **全部测速**：并发对全部节点做延迟 + 下行速度测试，带进度条，结果显示在节点行内
+- **订阅 / 导入页**：订阅 URL 导入（自动以域名为来源名）、已导入订阅列表与移除、多条分享链接粘贴导入
+- **设置页**：监听地址、日志级别、延迟/测速 URL、自动切换巡检间隔、启动自动设置系统代理、启动时自动运行、隐藏失效节点、自动切换最佳节点、Clash API 开关与地址/密钥、直连域名后缀列表
+- **日志页**：实时日志（按级别/关键字过滤、清空）
+- **侧栏**：运行状态卡片（监听地址、当前节点、模式、累计流量）、系统代理开关
+
+系统代理：开启后写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`（`ProxyEnable=1`、`ProxyServer`、`ProxyOverride` 绕过本地地址）并广播刷新；关闭窗口/停止代理时自动清除，避免残留。
+
+### 本地构建
+
+需要 Go 1.26+、Node 20+、Wails CLI v2.15、GCC（MinGW，部分 sing-box 依赖需要 cgo）。
+
+```powershell
+# 安装 Wails CLI（一次）
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
+
+# 构建桌面端（自动编译前端 + Go）
+wails build -tags "with_quic,with_utls,with_clash_api"
+# 产物: build/bin/cuntrubo.exe
+```
+
+开发调试：`wails dev -tags "with_quic,with_utls,with_clash_api"`。
+
+### 构建标签说明
+
+| 标签 | 作用 |
+| --- | --- |
+| `with_quic` | Hysteria2 / TUIC / QUIC 传输 |
+| `with_utls` | uTLS 指纹与 VLESS Reality（必需） |
+| `with_clash_api` | Clash API（默认开启，供第三方面板或调试） |
+
+若只需最小体积可去掉 `with_quic`（此时 Hysteria2/TUIC 不可用）。
+
+## 三、从源码构建 CLI
+
+```bash
+# Windows
+go build -tags "with_quic,with_utls,with_clash_api" -o bin/cuntrubo-cli.exe ./cmd/cuntrubo-cli/
+
+# Linux（静态，无需 cgo）
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags "with_quic,with_utls,with_clash_api" -o bin/cuntrubo-cli-linux-amd64 ./cmd/cuntrubo-cli/
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags "with_quic,with_utls,with_clash_api" -o bin/cuntrubo-cli-linux-arm64 ./cmd/cuntrubo-cli/
+
+# 测试
+go test -tags "with_quic,with_utls,with_clash_api" ./internal/engine/
+```
+
+## 四、工作原理
+
+```
+应用 / 系统 ──HTTP/SOCKS5──▶ 127.0.0.1:7890 (mixed-in)
+                                   │
+                          sing-box 路由（规则/全局/直连）
+                                   │
+                   selector(proxy) ──▶ node-<id>（VLESS/VMess/…）──▶ 上游服务器
+                                   └─▶ direct（直连）
+DNS: 直连域名走 local，其余 DoH(1.1.1.1, 直连)
+```
+
+- 每次启动/重载都按 `profiles.json + settings.json` 重新生成完整的 sing-box JSON 配置，再由 sing-box 官方扩展 JSON 解码器解析（校验完整）。
+- **节点热切换**不重建引擎：直接对运行中的 selector 出站调用 `SelectOutbound`，并写入 `cache.db` 持久化。
+- **模式切换**、**监听地址变更**、**节点增删**才重启引擎（`Reload`）。
+- 数据目录默认 `%AppData%\cuntrubo`（Windows）/ `~/.config/cuntrubo`（Linux）。
+
+## 五、常见问题
+
+- **启动报端口占用**：`listen_addr` 默认 7890、Clash API 默认 9090，被占用时在设置页/`listen` 命令里换端口。
+- **节点连不上**：先用 `delay` 测速；Reality 节点需保证 `public_key`/`short_id`/`sni` 完整；自签证书勾选「跳过证书校验」或填正确 SNI。
+- **规则模式访问国内慢**：内置直连列表在 `internal/engine/util.go` 的 `BuiltinDirectDomains()`，可用 `direct add/remove` 或设置页调整。
+- **Linux 无桌面环境**：`setSystemProxy` 依赖 `gsettings`；纯服务器环境请直接设 `http_proxy`/`https_proxy` 或用 `redir`/`tun` 方案。
+- **Windows 杀毒误报**：自编译产物未签名，属正常现象；可自行从源码构建。

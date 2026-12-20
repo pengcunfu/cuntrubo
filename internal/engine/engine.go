@@ -1,0 +1,517 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
+	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	sjson "github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service"
+)
+
+// Version 应用版本号。
+const Version = "1.0.0"
+
+const maxLogLines = 1000
+
+// LogEntry 是供界面展示的一条日志。
+type LogEntry struct {
+	Time  string `json:"time"`
+	Level string `json:"level"`
+	Msg   string `json:"msg"`
+}
+
+// TrafficStats 是当前流量统计。
+type TrafficStats struct {
+	UpTotal     int64 `json:"up_total"`
+	DownTotal   int64 `json:"down_total"`
+	UpRate      int64 `json:"up_rate"`   // 字节/秒
+	DownRate    int64 `json:"down_rate"` // 字节/秒
+	Connections int   `json:"connections"`
+}
+
+// Status 是运行状态快照。
+type Status struct {
+	Running   bool         `json:"running"`
+	Mode      string       `json:"mode"`
+	Listen    string       `json:"listen"`
+	Selected  string       `json:"selected"`
+	SelectedName string    `json:"selected_name"`
+	StartedAt string       `json:"started_at"`
+	Traffic   TrafficStats `json:"traffic"`
+}
+
+// Selector 是 sing-box selector 出站暴露的方法子集。
+type Selector interface {
+	SelectOutbound(tag string) bool
+	Selected(network string) adapter.Outbound
+}
+
+// platformWriter 把 sing-box 日志转发到回调与环形缓冲。
+type platformWriter struct {
+	lines   []LogEntry
+	onLog   func(LogEntry)
+	mu      sync.Mutex
+	levels  [8]log.Level
+	_enable bool
+}
+
+func (w *platformWriter) WriteMessage(level log.Level, message string) {
+	entry := LogEntry{
+		Time:  time.Now().Format("15:04:05"),
+		Level: levelName(level),
+		Msg:   message,
+	}
+	w.mu.Lock()
+	w.lines = append(w.lines, entry)
+	if len(w.lines) > maxLogLines {
+		w.lines = w.lines[len(w.lines)-maxLogLines:]
+	}
+	cb := w.onLog
+	w.mu.Unlock()
+	if cb != nil {
+		cb(entry)
+	}
+}
+
+func (w *platformWriter) snapshot() []LogEntry {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]LogEntry, len(w.lines))
+	copy(out, w.lines)
+	return out
+}
+
+func (w *platformWriter) clear() {
+	w.mu.Lock()
+	w.lines = nil
+	w.mu.Unlock()
+}
+
+func levelName(level log.Level) string {
+	switch level {
+	case log.LevelError, log.LevelFatal, log.LevelPanic:
+		return "error"
+	case log.LevelWarn:
+		return "warn"
+	case log.LevelInfo:
+		return "info"
+	default:
+		return "debug"
+	}
+}
+
+// Engine 管理 sing-box 实例的生命周期与状态。
+type Engine struct {
+	Store *Store
+	// OnLog 每当有日志产生时回调（可选）。
+	OnLog func(LogEntry)
+	// OnState 状态变化时回调（可选）。
+	OnState func(Status)
+	// LogOutput: "" 或 "stderr" 输出到 stderr；文件路径则写入文件（同时仍回调 OnLog）。
+	LogOutput string
+	// Results 测速结果持久化存储。
+	Results *Results
+
+	mu         sync.Mutex
+	instance   *box.Box
+	cancel     context.CancelFunc
+	startedAt  time.Time
+	selector   Selector
+	outbounds  adapter.OutboundManager
+	trafficMgr *trafficcontrol.Manager
+	writer     *platformWriter
+
+	traffic   TrafficStats
+	prevUp    int64
+	prevDown  int64
+	watchStop chan struct{}
+
+	autoStop chan struct{}
+}
+
+// NewEngine 创建引擎。
+func NewEngine(store *Store) *Engine {
+	e := &Engine{Store: store}
+	e.Results = LoadResults(store.Dir())
+	e.writer = &platformWriter{}
+	e.writer.onLog = func(entry LogEntry) {
+		if e.OnLog != nil {
+			e.OnLog(entry)
+		}
+	}
+	return e
+}
+
+// Running 是否正在运行。
+func (e *Engine) Running() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.instance != nil
+}
+
+// Start 按当前配置启动 sing-box。
+func (e *Engine) Start() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.startLocked()
+}
+
+func (e *Engine) startLocked() error {
+	if e.instance != nil {
+		return nil
+	}
+	settings := e.Store.Settings()
+	profiles := e.Store.Profiles()
+
+	raw, err := buildConfig(settings, profiles, e.LogOutput)
+	if err != nil {
+		return err
+	}
+	ctx := include.Context(context.Background())
+	options, err := sjson.UnmarshalExtendedContext[option.Options](ctx, raw)
+	if err != nil {
+		return fmt.Errorf("解析配置失败: %w", err)
+	}
+	if options.Experimental == nil {
+		options.Experimental = &option.ExperimentalOptions{}
+	}
+	options.Experimental.CacheFile = &option.CacheFileOptions{
+		Enabled: true,
+		Path:    e.Store.CachePath(),
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	instance, err := box.New(box.Options{
+		Context:           ctx,
+		Options:           options,
+		PlatformLogWriter: e.writer,
+	})
+	if err != nil {
+		cancel()
+		return fmt.Errorf("创建引擎失败: %w", err)
+	}
+	if err = instance.Start(); err != nil {
+		cancel()
+		_ = instance.Close()
+		return fmt.Errorf("启动引擎失败: %w", err)
+	}
+
+	e.instance = instance
+	e.cancel = cancel
+	e.startedAt = time.Now()
+	e.outbounds = instance.Outbound()
+	e.selector = nil
+	if ob, ok := instance.Outbound().Outbound(groupMain); ok {
+		if sel, ok := ob.(Selector); ok {
+			e.selector = sel
+		}
+	}
+	e.trafficMgr = service.PtrFromContext[trafficcontrol.Manager](ctx)
+
+	// 强制应用当前选中的节点
+	if settings.Selected != "" && e.selector != nil {
+		if _, ok := e.Store.GetProfile(settings.Selected); ok {
+			e.selector.SelectOutbound(nodeTag(settings.Selected))
+		}
+	}
+
+	e.prevUp, e.prevDown = 0, 0
+	e.traffic = TrafficStats{}
+	e.watchStop = make(chan struct{})
+	go e.watchTraffic(e.watchStop)
+
+	// 启动自动切换巡检（若开启）
+	e.autoStop = make(chan struct{})
+	go e.watchAutoSwitch(e.autoStop)
+
+	e.emitStateLocked()
+	return nil
+}
+
+// Stop 停止引擎。
+func (e *Engine) Stop() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.stopLocked()
+}
+
+func (e *Engine) stopLocked() error {
+	if e.instance == nil {
+		return nil
+	}
+	close(e.watchStop)
+	if e.autoStop != nil {
+		close(e.autoStop)
+		e.autoStop = nil
+	}
+	instance := e.instance
+	cancel := e.cancel
+	e.instance = nil
+	e.cancel = nil
+	e.selector = nil
+	e.outbounds = nil
+	e.trafficMgr = nil
+	cancel()
+	err := instance.Close()
+	e.emitStateLocked()
+	return err
+}
+
+// Reload 重启引擎以应用配置变更。
+func (e *Engine) Reload() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	wasRunning := e.instance != nil
+	if wasRunning {
+		if err := e.stopLocked(); err != nil {
+			// 继续尝试启动
+		}
+	}
+	return e.startLocked()
+}
+
+// SelectNode 切换当前节点。运行中热切换，不重启。
+func (e *Engine) SelectNode(id string) error {
+	if id != "" {
+		if _, ok := e.Store.GetProfile(id); !ok {
+			return errors.New("节点不存在")
+		}
+	}
+	e.Store.UpdateSettings(func(s *Settings) { s.Selected = id })
+	e.mu.Lock()
+	sel := e.selector
+	running := e.instance != nil
+	e.mu.Unlock()
+	if running {
+		if sel != nil && id != "" {
+			if !sel.SelectOutbound(nodeTag(id)) {
+				return errors.New("切换节点失败：节点不在选择器中")
+			}
+		} else if id == "" {
+			// 清空选中：回到自动选择第一个节点 → 需要重载
+			return e.Reload()
+		}
+		e.emitState()
+	}
+	return nil
+}
+
+// SetMode 设置路由模式：rule / global / direct。运行中会重启引擎。
+func (e *Engine) SetMode(mode string) error {
+	switch mode {
+	case "rule", "global", "direct":
+	default:
+		return fmt.Errorf("未知模式: %s", mode)
+	}
+	e.Store.UpdateSettings(func(s *Settings) { s.Mode = mode })
+	e.mu.Lock()
+	running := e.instance != nil
+	e.mu.Unlock()
+	if running {
+		return e.Reload()
+	}
+	e.emitState()
+	return nil
+}
+
+// DelayTest 对指定节点做延迟测试，返回毫秒。结果会写入测速结果存储。
+func (e *Engine) DelayTest(id string) (uint16, error) {
+	e.mu.Lock()
+	obm := e.outbounds
+	running := e.instance != nil
+	testURL := e.Store.Settings().TestURL
+	e.mu.Unlock()
+	if !running || obm == nil {
+		return 0, errors.New("引擎未运行")
+	}
+	ob, ok := obm.Outbound(nodeTag(id))
+	if !ok {
+		return 0, errors.New("节点未加载")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	delay, err := urltest.URLTest(ctx, testURL, ob)
+	res := TestResult{ID: id, TestedAt: time.Now().Unix()}
+	if err != nil {
+		res.Err = shortErr(err)
+		e.Results.Set(res)
+		_ = e.Results.Save()
+		return 0, err
+	}
+	if delay == 0 {
+		res.Err = "测试超时"
+		e.Results.Set(res)
+		_ = e.Results.Save()
+		return 0, errors.New("测试超时")
+	}
+	res.OK = true
+	res.DelayMs = int(delay)
+	if old, ok := e.Results.Get(id); ok && old.SpeedBps > 0 {
+		res.SpeedBps = old.SpeedBps // 保留上次速度
+	}
+	e.Results.Set(res)
+	_ = e.Results.Save()
+	return delay, nil
+}
+
+// ConfigJSON 返回当前生成的 sing-box 配置（脱敏）。
+func (e *Engine) ConfigJSON() string {
+	raw, err := buildConfig(e.Store.Settings(), e.Store.Profiles(), e.LogOutput)
+	if err != nil {
+		return "{}"
+	}
+	masked, err := maskConfigJSON(raw)
+	if err != nil {
+		return string(raw)
+	}
+	return string(masked)
+}
+
+// maskConfigJSON 把配置中的敏感字段值替换为 ******。
+func maskConfigJSON(raw []byte) ([]byte, error) {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	maskSecrets(m)
+	return json.MarshalIndent(m, "", "  ")
+}
+
+// ValidateRawConfig 校验配置能否被 sing-box 解析。
+func ValidateRawConfig(raw []byte) error {
+	ctx := include.Context(context.Background())
+	_, err := sjson.UnmarshalExtendedContext[option.Options](ctx, raw)
+	return err
+}
+
+func maskSecrets(v any) {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			switch k {
+			case "password", "uuid", "public_key", "private_key":
+				if s, ok := val.(string); ok && s != "" {
+					t[k] = "******"
+				}
+			default:
+				maskSecrets(val)
+			}
+		}
+	case []any:
+		for _, item := range t {
+			maskSecrets(item)
+		}
+	}
+}
+
+// Logs 返回缓存的日志。
+func (e *Engine) Logs() []LogEntry {
+	return e.writer.snapshot()
+}
+
+// ClearLogs 清空日志。
+func (e *Engine) ClearLogs() {
+	e.writer.clear()
+}
+
+// Traffic 返回流量统计快照。
+func (e *Engine) Traffic() TrafficStats {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.traffic
+}
+
+// Status 返回状态快照。
+func (e *Engine) Status() Status {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.statusLocked()
+}
+
+func (e *Engine) statusLocked() Status {
+	settings := e.Store.Settings()
+	st := Status{
+		Running:  e.instance != nil,
+		Mode:     settings.Mode,
+		Listen:   settings.ListenAddr,
+		Selected: settings.Selected,
+		Traffic:  e.traffic,
+	}
+	if p, ok := e.Store.GetProfile(settings.Selected); ok {
+		st.SelectedName = p.Name
+	}
+	if !e.startedAt.IsZero() && e.instance != nil {
+		st.StartedAt = e.startedAt.Format("2006-01-02 15:04:05")
+	}
+	return st
+}
+
+func (e *Engine) emitState() {
+	if e.OnState == nil {
+		return
+	}
+	e.mu.Lock()
+	st := e.statusLocked()
+	e.mu.Unlock()
+	e.OnState(st)
+}
+
+func (e *Engine) emitStateLocked() {
+	if e.OnState == nil {
+		return
+	}
+	e.OnState(e.statusLocked())
+}
+
+// watchTraffic 每秒采样一次流量。
+func (e *Engine) watchTraffic(stop <-chan struct{}) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			e.mu.Lock()
+			mgr := e.trafficMgr
+			if mgr == nil {
+				e.mu.Unlock()
+				continue
+			}
+			up, down := mgr.Total()
+			conns := mgr.ConnectionsLen()
+			e.traffic = TrafficStats{
+				UpTotal:     up,
+				DownTotal:   down,
+				UpRate:      maxInt64(0, up-e.prevUp),
+				DownRate:    maxInt64(0, down-e.prevDown),
+				Connections: conns,
+			}
+			e.prevUp, e.prevDown = up, down
+			traffic := e.traffic
+			e.mu.Unlock()
+			if e.OnState != nil {
+				_ = traffic
+				e.emitState()
+			}
+		}
+	}
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}

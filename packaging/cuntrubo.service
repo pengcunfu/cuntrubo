@@ -1,0 +1,20 @@
+[Unit]
+Description=cuntrubo proxy client (sing-box engine)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cuntrubo
+Group=cuntrubo
+Environment=CUNTRUBO_HOME=/etc/cuntrubo
+ExecStart=/usr/local/bin/cuntrubo-cli run --data-dir /etc/cuntrubo
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/etc/cuntrubo
+
+[Install]
+WantedBy=multi-user.target

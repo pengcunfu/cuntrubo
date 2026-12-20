@@ -1,0 +1,400 @@
+export namespace engine {
+	
+	export class LogEntry {
+	    time: string;
+	    level: string;
+	    msg: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new LogEntry(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.time = source["time"];
+	        this.level = source["level"];
+	        this.msg = source["msg"];
+	    }
+	}
+	export class Profile {
+	    id: string;
+	    name: string;
+	    type: string;
+	    server: string;
+	    port: number;
+	    uuid?: string;
+	    password?: string;
+	    method?: string;
+	    flow?: string;
+	    alter_id?: number;
+	    security?: string;
+	    tls?: boolean;
+	    sni?: string;
+	    alpn?: string;
+	    insecure?: boolean;
+	    fingerprint?: string;
+	    public_key?: string;
+	    short_id?: string;
+	    network?: string;
+	    path?: string;
+	    host?: string;
+	    service_name?: string;
+	    obfs_type?: string;
+	    obfs_pass?: string;
+	    congestion?: string;
+	    udp_relay?: string;
+	    multiplex?: boolean;
+	    source?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Profile(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.type = source["type"];
+	        this.server = source["server"];
+	        this.port = source["port"];
+	        this.uuid = source["uuid"];
+	        this.password = source["password"];
+	        this.method = source["method"];
+	        this.flow = source["flow"];
+	        this.alter_id = source["alter_id"];
+	        this.security = source["security"];
+	        this.tls = source["tls"];
+	        this.sni = source["sni"];
+	        this.alpn = source["alpn"];
+	        this.insecure = source["insecure"];
+	        this.fingerprint = source["fingerprint"];
+	        this.public_key = source["public_key"];
+	        this.short_id = source["short_id"];
+	        this.network = source["network"];
+	        this.path = source["path"];
+	        this.host = source["host"];
+	        this.service_name = source["service_name"];
+	        this.obfs_type = source["obfs_type"];
+	        this.obfs_pass = source["obfs_pass"];
+	        this.congestion = source["congestion"];
+	        this.udp_relay = source["udp_relay"];
+	        this.multiplex = source["multiplex"];
+	        this.source = source["source"];
+	    }
+	}
+	export class Settings {
+	    listen_addr: string;
+	    mode: string;
+	    selected: string;
+	    system_proxy: boolean;
+	    clash_api: boolean;
+	    clash_api_addr: string;
+	    clash_api_secret: string;
+	    test_url: string;
+	    speed_test_url: string;
+	    log_level: string;
+	    auto_start: boolean;
+	    hide_invalid: boolean;
+	    sort_by: string;
+	    auto_switch_best: boolean;
+	    auto_switch_interval: number;
+	    direct_domains: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new Settings(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.listen_addr = source["listen_addr"];
+	        this.mode = source["mode"];
+	        this.selected = source["selected"];
+	        this.system_proxy = source["system_proxy"];
+	        this.clash_api = source["clash_api"];
+	        this.clash_api_addr = source["clash_api_addr"];
+	        this.clash_api_secret = source["clash_api_secret"];
+	        this.test_url = source["test_url"];
+	        this.speed_test_url = source["speed_test_url"];
+	        this.log_level = source["log_level"];
+	        this.auto_start = source["auto_start"];
+	        this.hide_invalid = source["hide_invalid"];
+	        this.sort_by = source["sort_by"];
+	        this.auto_switch_best = source["auto_switch_best"];
+	        this.auto_switch_interval = source["auto_switch_interval"];
+	        this.direct_domains = source["direct_domains"];
+	    }
+	}
+	export class TrafficStats {
+	    up_total: number;
+	    down_total: number;
+	    up_rate: number;
+	    down_rate: number;
+	    connections: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new TrafficStats(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.up_total = source["up_total"];
+	        this.down_total = source["down_total"];
+	        this.up_rate = source["up_rate"];
+	        this.down_rate = source["down_rate"];
+	        this.connections = source["connections"];
+	    }
+	}
+	export class Status {
+	    running: boolean;
+	    mode: string;
+	    listen: string;
+	    selected: string;
+	    selected_name: string;
+	    started_at: string;
+	    traffic: TrafficStats;
+	
+	    static createFrom(source: any = {}) {
+	        return new Status(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.running = source["running"];
+	        this.mode = source["mode"];
+	        this.listen = source["listen"];
+	        this.selected = source["selected"];
+	        this.selected_name = source["selected_name"];
+	        this.started_at = source["started_at"];
+	        this.traffic = this.convertValues(source["traffic"], TrafficStats);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class TestResult {
+	    id: string;
+	    delay_ms: number;
+	    speed_bps: number;
+	    ok: boolean;
+	    err?: string;
+	    tested_at: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new TestResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.delay_ms = source["delay_ms"];
+	        this.speed_bps = source["speed_bps"];
+	        this.ok = source["ok"];
+	        this.err = source["err"];
+	        this.tested_at = source["tested_at"];
+	    }
+	}
+	export class TestProgress {
+	    total: number;
+	    done: number;
+	    ok: number;
+	    failed: number;
+	    current: string;
+	    running: boolean;
+	    best_id: string;
+	    best_delay: number;
+	    best_speed: number;
+	    results: TestResult[];
+	    error?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new TestProgress(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.total = source["total"];
+	        this.done = source["done"];
+	        this.ok = source["ok"];
+	        this.failed = source["failed"];
+	        this.current = source["current"];
+	        this.running = source["running"];
+	        this.best_id = source["best_id"];
+	        this.best_delay = source["best_delay"];
+	        this.best_speed = source["best_speed"];
+	        this.results = this.convertValues(source["results"], TestResult);
+	        this.error = source["error"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
+	
+	export class ViewProfile {
+	    id: string;
+	    name: string;
+	    type: string;
+	    server: string;
+	    port: number;
+	    uuid?: string;
+	    password?: string;
+	    method?: string;
+	    flow?: string;
+	    alter_id?: number;
+	    security?: string;
+	    tls?: boolean;
+	    sni?: string;
+	    alpn?: string;
+	    insecure?: boolean;
+	    fingerprint?: string;
+	    public_key?: string;
+	    short_id?: string;
+	    network?: string;
+	    path?: string;
+	    host?: string;
+	    service_name?: string;
+	    obfs_type?: string;
+	    obfs_pass?: string;
+	    congestion?: string;
+	    udp_relay?: string;
+	    multiplex?: boolean;
+	    source?: string;
+	    result: TestResult;
+	
+	    static createFrom(source: any = {}) {
+	        return new ViewProfile(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.type = source["type"];
+	        this.server = source["server"];
+	        this.port = source["port"];
+	        this.uuid = source["uuid"];
+	        this.password = source["password"];
+	        this.method = source["method"];
+	        this.flow = source["flow"];
+	        this.alter_id = source["alter_id"];
+	        this.security = source["security"];
+	        this.tls = source["tls"];
+	        this.sni = source["sni"];
+	        this.alpn = source["alpn"];
+	        this.insecure = source["insecure"];
+	        this.fingerprint = source["fingerprint"];
+	        this.public_key = source["public_key"];
+	        this.short_id = source["short_id"];
+	        this.network = source["network"];
+	        this.path = source["path"];
+	        this.host = source["host"];
+	        this.service_name = source["service_name"];
+	        this.obfs_type = source["obfs_type"];
+	        this.obfs_pass = source["obfs_pass"];
+	        this.congestion = source["congestion"];
+	        this.udp_relay = source["udp_relay"];
+	        this.multiplex = source["multiplex"];
+	        this.source = source["source"];
+	        this.result = this.convertValues(source["result"], TestResult);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+
+}
+
+export namespace main {
+	
+	export class State {
+	    status: engine.Status;
+	    profiles: engine.ViewProfile[];
+	    settings: engine.Settings;
+	    version: string;
+	    data_dir: string;
+	    sys_proxy: boolean;
+	    total: number;
+	    test: engine.TestProgress;
+	
+	    static createFrom(source: any = {}) {
+	        return new State(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.status = this.convertValues(source["status"], engine.Status);
+	        this.profiles = this.convertValues(source["profiles"], engine.ViewProfile);
+	        this.settings = this.convertValues(source["settings"], engine.Settings);
+	        this.version = source["version"];
+	        this.data_dir = source["data_dir"];
+	        this.sys_proxy = source["sys_proxy"];
+	        this.total = source["total"];
+	        this.test = this.convertValues(source["test"], engine.TestProgress);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+
+}
+

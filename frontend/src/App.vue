@@ -1,0 +1,1109 @@
+<script setup>
+import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
+import * as api from '../wailsjs/go/main/App.js'
+import { EventsOn } from '../wailsjs/runtime/runtime.js'
+
+// ---------- 状态 ----------
+const state = ref(null)
+const logs = ref([])
+const testProgress = ref(null) // 批量测速进度
+const tabs = [
+  { key: 'nodes', label: '节点' },
+  { key: 'sub', label: '订阅 / 导入' },
+  { key: 'settings', label: '设置' },
+  { key: 'logs', label: '日志' },
+]
+const tab = ref('nodes')
+const toast = ref(null)
+const busy = ref(false)
+const sortBy = ref('default')
+const hideInvalid = ref(false)
+
+let toastTimer = null
+function notify(msg, type = 'info') {
+  toast.value = { msg, type }
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { toast.value = null }, 3200)
+}
+
+async function refresh() {
+  try {
+    state.value = await api.GetState()
+    sortBy.value = state.value.settings?.sort_by || 'default'
+    hideInvalid.value = !!state.value.settings?.hide_invalid
+    if (state.value.test?.running) testProgress.value = state.value.test
+  } catch (e) {
+    notify('读取状态失败: ' + e, 'error')
+  }
+}
+
+const running = computed(() => state.value?.status?.running)
+const profiles = computed(() => state.value?.profiles || [])
+const settings = computed(() => state.value?.settings || {})
+const status = computed(() => state.value?.status || {})
+const selectedId = computed(() => state.value?.status?.selected || '')
+const totalCount = computed(() => state.value?.total ?? profiles.value.length)
+const testing = computed(() => !!testProgress.value?.running)
+const autoSwitchOn = computed(() => !!settings.value.auto_switch_best)
+
+// 节点视图中的测速结果（id -> TestResult）
+const resultMap = computed(() => {
+  const m = {}
+  for (const vp of profiles.value) {
+    if (vp.result && vp.result.tested_at) m[vp.id] = vp.result
+  }
+  return m
+})
+
+// ---------- 生命周期 ----------
+let logOff = null
+let stateOff = null
+let testOff = null
+onMounted(async () => {
+  await refresh()
+  try {
+    logs.value = await api.GetLogs()
+  } catch (_) {}
+  logOff = EventsOn('log', (entry) => {
+    logs.value.push(entry)
+    if (logs.value.length > 600) logs.value.splice(0, logs.value.length - 600)
+    if (tab.value === 'logs') scrollLogs()
+  })
+  stateOff = EventsOn('state', (st) => {
+    if (state.value) state.value.status = st
+  })
+  testOff = EventsOn('test-progress', (p) => {
+    testProgress.value = p
+  })
+})
+onUnmounted(() => {
+  if (logOff) logOff()
+  if (stateOff) stateOff()
+  if (testOff) testOff()
+})
+
+// ---------- 代理开关 ----------
+async function toggleProxy() {
+  busy.value = true
+  try {
+    if (running.value) {
+      await api.StopProxy()
+      notify('代理已停止')
+    } else {
+      await api.StartProxy()
+      notify('代理已启动')
+    }
+  } catch (e) {
+    notify(String(e), 'error')
+  } finally {
+    busy.value = false
+    await refresh()
+  }
+}
+
+async function toggleSysProxy() {
+  try {
+    await api.SetSystemProxy(!settings.value.system_proxy)
+    notify(settings.value.system_proxy ? '系统代理已开启' : '系统代理已关闭')
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+  await refresh()
+}
+
+async function changeMode(e) {
+  try {
+    await api.SetMode(e.target.value)
+    notify('模式已切换')
+  } catch (err) {
+    notify(String(err), 'error')
+  }
+  await refresh()
+}
+
+// ---------- 节点 ----------
+async function selectNode(p) {
+  try {
+    await api.SelectProfile(p.id)
+    notify('已切换到: ' + p.name)
+    await refresh()
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+}
+
+async function testOne(p) {
+  if (!running.value) return notify('请先启动代理', 'warn')
+  try {
+    await api.TestDelay(p.id)
+  } catch (e) {}
+  // 再测下行速度（不阻塞界面，失败不影响延迟结果）
+  try {
+    await api.TestSpeed(p.id)
+  } catch (e) {}
+  await refresh()
+}
+
+async function testSpeedOne(p) {
+  if (!running.value) return notify('请先启动代理', 'warn')
+  try {
+    await api.TestSpeed(p.id)
+    notify(`测速完成: ${p.name}`)
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+  await refresh()
+}
+
+async function testAll() {
+  if (!running.value) return notify('请先启动代理', 'warn')
+  if (testing.value) return
+  testProgress.value = { total: totalCount.value, done: 0, ok: 0, failed: 0, running: true, results: [] }
+  try {
+    await api.TestAllDelays()
+    notify('测速完成')
+  } catch (e) {
+    notify(String(e), 'error')
+  } finally {
+    await refresh()
+  }
+}
+
+async function cancelTest() {
+  try { await api.CancelTest() } catch (_) {}
+}
+
+async function removeNode(p) {
+  if (!confirm(`确定删除节点「${p.name}」？`)) return
+  try {
+    await api.RemoveProfile(p.id)
+    await refresh()
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+}
+
+async function changeSort(e) {
+  sortBy.value = e.target.value
+  try { await api.SetSortBy(sortBy.value) } catch (_) {}
+  await refresh()
+}
+
+async function toggleHideInvalid() {
+  hideInvalid.value = !hideInvalid.value
+  try { await api.SetHideInvalid(hideInvalid.value) } catch (_) {}
+  await refresh()
+}
+
+async function toggleAutoSwitch() {
+  const next = !autoSwitchOn.value
+  try {
+    await api.SetAutoSwitchBest(next)
+    notify(next ? '已开启自动切换最佳节点（每 10 分钟巡检）' : '已关闭自动切换最佳节点')
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+  await refresh()
+}
+
+function delayText(vp) {
+  const r = resultMap.value[vp.id]
+  if (!r || !r.tested_at) return ''
+  if (!r.ok) return '失效'
+  return r.delay_ms + ' ms'
+}
+function delayClass(vp) {
+  const r = resultMap.value[vp.id]
+  if (!r || !r.tested_at) return ''
+  if (!r.ok) return 'bad'
+  if (r.delay_ms < 150) return 'good'
+  if (r.delay_ms < 400) return 'mid'
+  return 'slow'
+}
+function speedText(vp) {
+  const r = resultMap.value[vp.id]
+  if (!r || !r.tested_at || !r.ok || !r.speed_bps) return ''
+  return fmtSpeed(r.speed_bps)
+}
+function speedClass(vp) {
+  const r = resultMap.value[vp.id]
+  if (!r || !r.tested_at || !r.ok || !r.speed_bps) return ''
+  if (r.speed_bps >= 5 * 1024 * 1024) return 'good'
+  if (r.speed_bps >= 1 * 1024 * 1024) return 'mid'
+  return 'slow'
+}
+function fmtSpeed(bps) {
+  const n = Number(bps) || 0
+  if (n < 1024) return n + ' B/s'
+  const units = ['KB/s', 'MB/s', 'GB/s']
+  let v = n / 1024, i = 0
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
+  return v.toFixed(1) + ' ' + units[i]
+}
+
+// ---------- 添加节点表单 ----------
+const showEditor = ref(false)
+const editing = ref(null)
+const emptyForm = () => ({
+  id: '', name: '', type: 'vless', server: '', port: 443,
+  uuid: '', password: '', method: 'aes-256-gcm', flow: '', alter_id: 0,
+  security: 'auto', tls: true, sni: '', alpn: '', insecure: false,
+  fingerprint: '', public_key: '', short_id: '',
+  network: 'tcp', path: '', host: '', service_name: '',
+  obfs_type: '', obfs_pass: '', congestion: '', udp_relay: '', multiplex: false,
+})
+const form = ref(emptyForm())
+
+function openAdd() {
+  editing.value = null
+  form.value = emptyForm()
+  showEditor.value = true
+}
+function openEdit(p) {
+  editing.value = p
+  form.value = { ...emptyForm(), ...p }
+  showEditor.value = true
+}
+async function saveProfile() {
+  const f = form.value
+  if (!f.name || !f.server || !f.port) return notify('名称、服务器、端口为必填项', 'warn')
+  f.port = Number(f.port) || 0
+  try {
+    await api.AddProfile({ ...f })
+    showEditor.value = false
+    notify(editing.value ? '节点已更新' : '节点已添加')
+    await refresh()
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+}
+
+const typeNeeds = computed(() => {
+  const t = form.value.type
+  return {
+    uuid: ['vless', 'vmess', 'tuic'].includes(t),
+    password: ['trojan', 'shadowsocks', 'hysteria2', 'tuic', 'anytls'].includes(t),
+    method: t === 'shadowsocks',
+    flow: t === 'vless',
+    alterId: t === 'vmess',
+    security: t === 'vmess',
+    tls: ['vless', 'vmess', 'trojan', 'hysteria2', 'tuic', 'anytls'].includes(t),
+    transport: ['vless', 'vmess', 'trojan'].includes(t),
+    obfs: t === 'hysteria2',
+    tuic: t === 'tuic',
+    multiplex: ['vless', 'vmess', 'trojan'].includes(t),
+  }
+})
+
+// ---------- 链接导入 ----------
+const linkText = ref('')
+async function importLinks() {
+  if (!linkText.value.trim()) return
+  try {
+    const n = await api.ImportLink(linkText.value)
+    notify(`已导入 ${n} 个节点`)
+    linkText.value = ''
+    await refresh()
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+}
+
+// ---------- 订阅 ----------
+const subUrl = ref('')
+const subName = ref('')
+async function importSub() {
+  if (!subUrl.value.trim()) return notify('请填写订阅地址', 'warn')
+  busy.value = true
+  try {
+    const n = await api.ImportFromURL(subUrl.value.trim(), subName.value.trim())
+    notify(`订阅导入完成，新增 ${n} 个节点`)
+    subUrl.value = ''
+    subName.value = ''
+    await refresh()
+  } catch (e) {
+    notify(String(e), 'error')
+  } finally {
+    busy.value = false
+  }
+}
+const sources = computed(() => {
+  const m = new Map()
+  for (const p of profiles.value) {
+    if (p.source && p.source !== 'manual') {
+      m.set(p.source, (m.get(p.source) || 0) + 1)
+    }
+  }
+  return [...m].map(([source, count]) => ({ source, count, name: source.replace(/^sub:/, '') }))
+})
+async function removeSource(s) {
+  if (!confirm(`确定删除订阅「${s.name}」下的 ${s.count} 个节点？`)) return
+  try {
+    await api.RemoveSource(s.source)
+    notify('订阅已移除')
+    await refresh()
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+}
+
+// ---------- 设置 ----------
+const settingsForm = ref(null)
+const directText = ref('')
+async function saveSettings() {
+  const s = { ...settingsForm.value }
+  s.direct_domains = directText.value.split(/\s+/).map(x => x.trim()).filter(Boolean)
+  try {
+    await api.UpdateSettings(s)
+    notify('设置已保存')
+    await refresh()
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+}
+function syncSettingsForm() {
+  settingsForm.value = { ...settings.value }
+  directText.value = (settings.value.direct_domains || []).join('\n')
+}
+function switchTab(key) {
+  tab.value = key
+  if (key === 'settings') syncSettingsForm()
+}
+onMounted(async () => {
+  await refresh()
+  syncSettingsForm()
+})
+
+// ---------- 日志 ----------
+const logBox = ref(null)
+const logLevel = ref('all')
+const logKeywords = ref('')
+const filteredLogs = computed(() => {
+  let arr = logs.value
+  if (logLevel.value !== 'all') {
+    arr = arr.filter(l => l.level === logLevel.value)
+  }
+  const kw = logKeywords.value.trim().toLowerCase()
+  if (kw) {
+    arr = arr.filter(l => l.msg.toLowerCase().includes(kw))
+  }
+  return arr
+})
+async function scrollLogs() {
+  await nextTick()
+  if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight
+}
+async function clearLogs() {
+  await api.ClearLogs()
+  await refreshLogs()
+}
+async function refreshLogs() {
+  try { logs.value = await api.GetLogs() } catch (_) {}
+}
+
+// ---------- 配置预览 ----------
+const showConfig = ref(false)
+const configText = ref('')
+async function openConfig() {
+  configText.value = await api.GetConfig()
+  showConfig.value = true
+}
+
+// ---------- 工具 ----------
+function fmtBytes(n) {
+  n = Number(n) || 0
+  if (n < 1024) return n + ' B'
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let v = n / 1024, i = 0
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
+  return v.toFixed(1) + ' ' + units[i]
+}
+function fmtRate(n) { return fmtBytes(n) + '/s' }
+function kindLabel(t) {
+  return ({ vless: 'VLESS', vmess: 'VMess', trojan: 'Trojan', shadowsocks: 'SS', hysteria2: 'HY2', tuic: 'TUIC', anytls: 'AnyTLS' })[t] || t
+}
+function kindColor(t) {
+  return ({
+    vless: '#4f8cff', vmess: '#9b6cff', trojan: '#35c37d', shadowsocks: '#f0b54a',
+    hysteria2: '#ff7ab6', tuic: '#3ec7c7', anytls: '#ff9b52',
+  })[t] || '#8b93a7'
+}
+</script>
+
+<template>
+  <div v-if="!state" class="loading">加载中…</div>
+
+  <div v-else class="layout">
+    <!-- 顶栏 -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">村</span>
+        <div>
+          <div class="brand-name">cuntrubo</div>
+          <div class="brand-sub">v{{ state.version }} · sing-box 引擎</div>
+        </div>
+      </div>
+
+      <div class="status-chips">
+        <div class="chip" :class="{ on: running }">
+          <span class="dot"></span>{{ running ? '运行中' : '已停止' }}
+        </div>
+        <div v-if="running" class="chip rate">↑ {{ fmtRate(status.traffic?.up_rate) }}</div>
+        <div v-if="running" class="chip rate">↓ {{ fmtRate(status.traffic?.down_rate) }}</div>
+        <div v-if="running" class="chip">连接 {{ status.traffic?.connections || 0 }}</div>
+      </div>
+
+      <div class="top-actions">
+        <button class="ghost small" @click="openConfig">查看配置</button>
+        <button v-if="running" class="danger" :disabled="busy" @click="toggleProxy">停止代理</button>
+        <button v-else class="primary" :disabled="busy" @click="toggleProxy">启动代理</button>
+      </div>
+    </header>
+
+    <div class="body">
+      <!-- 侧栏 -->
+      <aside class="sidebar">
+        <nav class="nav">
+          <button v-for="t in tabs" :key="t.key" class="nav-item" :class="{ active: tab === t.key }" @click="switchTab(t.key)">
+            {{ t.label }}
+            <span v-if="t.key === 'nodes'" class="badge">{{ profiles.length }}</span>
+          </button>
+        </nav>
+
+        <div class="side-card">
+          <div class="side-title">运行状态</div>
+          <div class="kv"><span>混合代理</span><b>{{ settings.listen_addr }}</b></div>
+          <div class="kv"><span>当前节点</span><b>{{ status.selected_name || '自动' }}</b></div>
+          <div class="kv"><span>模式</span><b>{{ status.mode }}</b></div>
+          <div class="kv"><span>累计流量</span><b>↑{{ fmtBytes(status.traffic?.up_total) }} ↓{{ fmtBytes(status.traffic?.down_total) }}</b></div>
+        </div>
+
+        <div class="side-card">
+          <div class="side-title">系统代理</div>
+          <label class="switch-row">
+            <span>{{ settings.system_proxy ? '已开启' : '已关闭' }}</span>
+            <input type="checkbox" class="switch" :checked="settings.system_proxy" @change="toggleSysProxy">
+          </label>
+          <div class="hint">监听于 {{ settings.listen_addr }}</div>
+        </div>
+      </aside>
+
+      <!-- 主区域 -->
+      <main class="main">
+        <!-- 节点页 -->
+        <section v-if="tab === 'nodes'" class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              节点
+              <span class="muted">{{ profiles.length }}<template v-if="hideInvalid || sortBy !== 'default'"> / {{ totalCount }}</template> 个</span>
+            </div>
+            <div class="row gap">
+              <select class="mode-select" :value="status.mode" @change="changeMode" title="路由模式">
+                <option value="rule">规则模式</option>
+                <option value="global">全局模式</option>
+                <option value="direct">直连模式</option>
+              </select>
+              <button class="small primary" @click="openAdd">+ 添加节点</button>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div class="tool-group">
+              <span class="tool-label">排序</span>
+              <select class="tool-select" :value="sortBy" @change="changeSort" title="节点排序">
+                <option value="default">默认顺序</option>
+                <option value="speed">按速度（快→慢）</option>
+                <option value="delay">按延迟（低→高）</option>
+              </select>
+            </div>
+            <button class="small toggle" :class="{ on: hideInvalid }" @click="toggleHideInvalid" title="隐藏测速失败的节点">
+              {{ hideInvalid ? '✓ ' : '' }}隐藏失效节点
+            </button>
+            <button class="small toggle" :class="{ on: autoSwitchOn }" @click="toggleAutoSwitch" title="定时测速并自动切换到最佳节点">
+              {{ autoSwitchOn ? '✓ ' : '' }}自动切换最佳节点
+            </button>
+            <div class="tool-spacer"></div>
+            <template v-if="testing">
+              <span class="test-progress">
+                测速中 {{ testProgress.done }}/{{ testProgress.total }}
+                <span class="tp-ok">✓{{ testProgress.ok }}</span>
+                <span class="tp-fail">✗{{ testProgress.failed }}</span>
+              </span>
+              <button class="small ghost danger" @click="cancelTest">停止</button>
+            </template>
+            <button v-else class="small" :disabled="!running || busy" @click="testAll" title="延迟 + 下行速度测试全部节点">全部测速</button>
+          </div>
+          <div v-if="testing" class="progress-bar">
+            <div class="progress-fill" :style="{ width: (testProgress.total ? (testProgress.done / testProgress.total * 100) : 0) + '%' }"></div>
+          </div>
+
+          <div class="node-list">
+            <div v-if="profiles.length === 0" class="empty">
+              <div class="empty-ico">⇅</div>
+              <div v-if="totalCount > 0 && hideInvalid">全部节点都被隐藏了（都已失效）</div>
+              <div v-else>还没有节点</div>
+              <div class="muted" v-if="totalCount === 0">在「订阅 / 导入」页粘贴分享链接或订阅地址，或点击「添加节点」手动填写</div>
+              <button v-if="totalCount > 0" class="small" @click="toggleHideInvalid">显示全部节点</button>
+            </div>
+
+            <div v-for="(vp, idx) in profiles" :key="vp.id" class="node"
+                 :class="{ selected: vp.id === selectedId, invalid: vp.result && vp.result.tested_at && !vp.result.ok }"
+                 @click="selectNode(vp)">
+              <div class="node-radio"><span v-if="vp.id === selectedId"></span></div>
+              <div class="node-rank" v-if="sortBy !== 'default' || testing">{{ idx + 1 }}</div>
+              <div class="kind-tag" :style="{ color: kindColor(vp.type), borderColor: kindColor(vp.type) }">{{ kindLabel(vp.type) }}</div>
+              <div class="node-main">
+                <div class="node-name-line">
+                  <span class="node-name">{{ vp.name }}</span>
+                  <span class="delay-val" :class="delayClass(vp)" title="延迟">{{ delayText(vp) || '—' }}</span>
+                  <span class="speed-val" :class="speedClass(vp)" title="下行速度">{{ speedText(vp) || '—' }}</span>
+                </div>
+                <div class="node-meta">
+                  {{ vp.server }}:{{ vp.port }}
+                  <span v-if="vp.tls || vp.public_key" class="meta-tag">TLS</span>
+                  <span v-if="vp.public_key" class="meta-tag">Reality</span>
+                  <span v-if="vp.network && vp.network !== 'tcp'" class="meta-tag">{{ vp.network }}</span>
+                  <span v-if="vp.source && vp.source !== 'manual'" class="meta-tag src">{{ vp.source.replace(/^sub:/, '') }}</span>
+                </div>
+              </div>
+              <div class="node-actions" @click.stop>
+                <button class="small ghost" :disabled="!running" @click="testOne(vp)" title="测延迟+速度">测速</button>
+                <button class="small ghost" @click="openEdit(vp)">编辑</button>
+                <button class="small ghost danger" @click="removeNode(vp)" title="删除">✕</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 订阅页 -->
+        <section v-if="tab === 'sub'" class="panel scroll">
+          <div class="card">
+            <div class="card-title">订阅地址导入</div>
+            <div class="form-grid">
+              <div class="field">
+                <label>订阅 URL</label>
+                <input v-model="subUrl" placeholder="https://example.com/subscribe?token=…" @keyup.enter="importSub">
+              </div>
+              <div class="field">
+                <label>名称（可选）</label>
+                <input v-model="subName" placeholder="默认取域名">
+              </div>
+            </div>
+            <div class="row" style="margin-top:12px">
+              <button class="primary" :disabled="busy" @click="importSub">{{ busy ? '导入中…' : '导入订阅' }}</button>
+              <span class="muted">支持 base64 链接列表、Clash YAML 订阅</span>
+            </div>
+          </div>
+
+          <div v-if="sources.length" class="card">
+            <div class="card-title">已导入的订阅</div>
+            <div v-for="s in sources" :key="s.source" class="source-row">
+              <div>
+                <div>{{ s.name }}</div>
+                <div class="muted">{{ s.count }} 个节点</div>
+              </div>
+              <button class="small ghost danger" @click="removeSource(s)">移除</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">分享链接导入</div>
+            <textarea v-model="linkText" rows="7" placeholder="粘贴一条或多条分享链接，每行一条：
+vless://…@host:443?security=reality&sni=…#名称
+vmess://BASE64…
+trojan://密码@host:443?…
+ss://BASE64…@host:port#名称
+hysteria2://密码@host:443?…
+tuic://uuid:密码@host:443?…
+anytls://密码@host:443?…"></textarea>
+            <div class="row" style="margin-top:12px">
+              <button class="primary" @click="importLinks">导入链接</button>
+              <span class="muted">支持 vless / vmess / trojan / ss / hy2 / tuic / anytls</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 设置页 -->
+        <section v-if="tab === 'settings' && settingsForm" class="panel scroll">
+          <div class="card">
+            <div class="card-title">基础设置</div>
+            <div class="form-grid">
+              <div class="field">
+                <label>混合代理监听地址（HTTP + SOCKS5）</label>
+                <input v-model="settingsForm.listen_addr" placeholder="127.0.0.1:7890">
+              </div>
+              <div class="field">
+                <label>日志级别</label>
+                <select v-model="settingsForm.log_level">
+                  <option value="debug">debug</option>
+                  <option value="info">info</option>
+                  <option value="warn">warn</option>
+                  <option value="error">error</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>延迟测试 URL</label>
+                <input v-model="settingsForm.test_url" placeholder="https://www.gstatic.com/generate_204">
+              </div>
+              <div class="field">
+                <label>下行测速 URL</label>
+                <input v-model="settingsForm.speed_test_url" placeholder="https://speed.cloudflare.com/__down?bytes=10485760">
+              </div>
+              <div class="field">
+                <label>自动切换巡检间隔（分钟）</label>
+                <input v-model.number="settingsForm.auto_switch_interval" type="number" min="1" max="1440">
+              </div>
+            </div>
+            <div class="options-row">
+              <label class="check"><input type="checkbox" v-model="settingsForm.system_proxy"> 启动代理时自动设置系统代理</label>
+              <label class="check"><input type="checkbox" v-model="settingsForm.auto_start"> 启动应用时自动运行代理</label>
+              <label class="check"><input type="checkbox" v-model="settingsForm.auto_switch_best"> 自动切换最佳节点（定时巡检，选速度/延迟最优的节点）</label>
+              <label class="check"><input type="checkbox" v-model="settingsForm.hide_invalid"> 隐藏测速失效的节点</label>
+              <label class="check"><input type="checkbox" v-model="settingsForm.clash_api"> 开启 Clash API（供第三方面板使用）</label>
+            </div>
+            <div v-if="settingsForm.clash_api" class="form-grid" style="margin-top:10px">
+              <div class="field">
+                <label>Clash API 监听地址</label>
+                <input v-model="settingsForm.clash_api_addr" placeholder="127.0.0.1:9090">
+              </div>
+              <div class="field">
+                <label>Clash API 密钥（可选）</label>
+                <input v-model="settingsForm.clash_api_secret" placeholder="留空表示无鉴权">
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">规则模式直连域名（每行一个后缀）</div>
+            <textarea v-model="directText" rows="10" spellcheck="false"></textarea>
+            <div class="hint" style="margin-top:8px">规则模式下匹配这些域名后缀的流量直连；IP 为私有地址的连接也会直连。</div>
+          </div>
+
+          <div class="row">
+            <button class="primary" @click="saveSettings">保存设置</button>
+            <button class="ghost" @click="syncSettingsForm">重置</button>
+            <button class="ghost" @click="api.OpenDataDir()">打开数据目录</button>
+          </div>
+        </section>
+
+        <!-- 日志页 -->
+        <section v-if="tab === 'logs'" class="panel">
+          <div class="panel-head">
+            <div class="panel-title">日志</div>
+            <div class="row gap">
+              <select v-model="logLevel" style="width:110px">
+                <option value="all">全部级别</option>
+                <option value="info">info</option>
+                <option value="warn">warn</option>
+                <option value="error">error</option>
+                <option value="debug">debug</option>
+              </select>
+              <input v-model="logKeywords" placeholder="过滤关键字…" style="width:200px">
+              <button class="small" @click="refreshLogs">刷新</button>
+              <button class="small ghost danger" @click="clearLogs">清空</button>
+            </div>
+          </div>
+          <div ref="logBox" class="log-box">
+            <div v-for="(l, i) in filteredLogs" :key="i" class="log-line" :class="'lv-' + l.level">
+              <span class="log-time">{{ l.time }}</span>
+              <span class="log-level">{{ l.level.toUpperCase() }}</span>
+              <span class="log-msg">{{ l.msg }}</span>
+            </div>
+            <div v-if="filteredLogs.length === 0" class="muted" style="padding:20px">暂无日志</div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- 节点编辑弹窗 -->
+    <div v-if="showEditor" class="modal-mask" @click.self="showEditor = false">
+      <div class="modal">        <div class="modal-head">
+          <div>{{ editing ? '编辑节点' : '添加节点' }}</div>
+          <button class="small ghost" @click="showEditor = false">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="form-grid">
+            <div class="field">
+              <label>名称</label>
+              <input v-model="form.name" placeholder="给节点起个名字">
+            </div>
+            <div class="field">
+              <label>类型</label>
+              <select v-model="form.type">
+                <option value="vless">VLESS</option>
+                <option value="vmess">VMess</option>
+                <option value="trojan">Trojan</option>
+                <option value="shadowsocks">Shadowsocks</option>
+                <option value="hysteria2">Hysteria2</option>
+                <option value="tuic">TUIC</option>
+                <option value="anytls">AnyTLS</option>
+              </select>
+            </div>
+            <div class="field" style="grid-column: span 2">
+              <label>服务器</label>
+              <input v-model="form.server" placeholder="example.com 或 IP">
+            </div>
+            <div class="field">
+              <label>端口</label>
+              <input v-model.number="form.port" type="number" min="1" max="65535">
+            </div>
+            <div v-if="typeNeeds.uuid" class="field">
+              <label>UUID</label>
+              <input v-model="form.uuid" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+            </div>
+            <div v-if="typeNeeds.password" class="field">
+              <label>密码</label>
+              <input v-model="form.password" type="text">
+            </div>
+            <div v-if="typeNeeds.method" class="field">
+              <label>加密方式</label>
+              <select v-model="form.method">
+                <option>aes-128-gcm</option><option>aes-256-gcm</option>
+                <option>chacha20-ietf-poly1305</option><option>xchacha20-ietf-poly1305</option>
+                <option>2022-blake3-aes-128-gcm</option><option>2022-blake3-aes-256-gcm</option>
+                <option>2022-blake3-chacha20-poly1305</option>
+              </select>
+            </div>
+            <div v-if="typeNeeds.flow" class="field">
+              <label>Flow</label>
+              <input v-model="form.flow" placeholder="xtls-rprx-vision（可选）">
+            </div>
+            <div v-if="typeNeeds.alterId" class="field">
+              <label>Alter ID</label>
+              <input v-model.number="form.alter_id" type="number" min="0">
+            </div>
+            <div v-if="typeNeeds.security" class="field">
+              <label>VMess 加密</label>
+              <select v-model="form.security">
+                <option value="auto">auto</option><option value="aes-128-gcm">aes-128-gcm</option>
+                <option value="chacha20-poly1305">chacha20-poly1305</option><option value="none">none</option>
+              </select>
+            </div>
+          </div>
+
+          <div v-if="typeNeeds.tls" class="form-grid" style="margin-top:6px">
+            <label class="check" style="grid-column: span 2"><input type="checkbox" v-model="form.tls"> 启用 TLS</label>
+            <div class="field">
+              <label>SNI</label>
+              <input v-model="form.sni" placeholder="默认同服务器地址">
+            </div>
+            <div class="field">
+              <label>ALPN（逗号分隔）</label>
+              <input v-model="form.alpn" placeholder="h2,http/1.1（可选）">
+            </div>
+            <div class="field">
+              <label>uTLS 指纹</label>
+              <select v-model="form.fingerprint">
+                <option value="">无</option><option value="chrome">chrome</option>
+                <option value="firefox">firefox</option><option value="safari">safari</option>
+                <option value="edge">edge</option><option value="ios">ios</option>
+                <option value="android">android</option><option value="random">random</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>&nbsp;</label>
+              <label class="check"><input type="checkbox" v-model="form.insecure"> 跳过证书校验</label>
+            </div>
+            <div class="field">
+              <label>Reality 公钥</label>
+              <input v-model="form.public_key" placeholder="可选">
+            </div>
+            <div class="field">
+              <label>Reality Short ID</label>
+              <input v-model="form.short_id" placeholder="可选">
+            </div>
+          </div>
+
+          <div v-if="typeNeeds.transport" class="form-grid" style="margin-top:6px">
+            <div class="field">
+              <label>传输层</label>
+              <select v-model="form.network">
+                <option value="tcp">tcp</option><option value="ws">ws</option>
+                <option value="grpc">grpc</option><option value="h2">h2</option>
+              </select>
+            </div>
+            <div v-if="form.network === 'ws' || form.network === 'h2'" class="field">
+              <label>路径 Path</label>
+              <input v-model="form.path" placeholder="/">
+            </div>
+            <div v-if="form.network === 'ws' || form.network === 'h2'" class="field">
+              <label>Host</label>
+              <input v-model="form.host" placeholder="可选">
+            </div>
+            <div v-if="form.network === 'grpc'" class="field">
+              <label>Service Name</label>
+              <input v-model="form.service_name">
+            </div>
+          </div>
+
+          <div v-if="typeNeeds.obfs" class="form-grid" style="margin-top:6px">
+            <div class="field">
+              <label>混淆类型</label>
+              <select v-model="form.obfs_type">
+                <option value="">无</option><option value="salamander">salamander</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>混淆密码</label>
+              <input v-model="form.obfs_pass">
+            </div>
+          </div>
+
+          <div v-if="typeNeeds.tuic" class="form-grid" style="margin-top:6px">
+            <div class="field">
+              <label>拥塞控制</label>
+              <select v-model="form.congestion">
+                <option value="">默认</option><option value="bbr">bbr</option>
+                <option value="cubic">cubic</option><option value="new_reno">new_reno</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>UDP 中继模式</label>
+              <select v-model="form.udp_relay">
+                <option value="">默认</option><option value="native">native</option><option value="quic">quic</option>
+              </select>
+            </div>
+          </div>
+
+          <div v-if="typeNeeds.multiplex" style="margin-top:8px">
+            <label class="check"><input type="checkbox" v-model="form.multiplex"> 启用多路复用（h2mux）</label>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="ghost" @click="showEditor = false">取消</button>
+          <button class="primary" @click="saveProfile">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 配置预览弹窗 -->
+    <div v-if="showConfig" class="modal-mask" @click.self="showConfig = false">
+      <div class="modal wide">
+        <div class="modal-head">
+          <div>sing-box 配置（已脱敏）</div>
+          <button class="small ghost" @click="showConfig = false">✕</button>
+        </div>
+        <div class="modal-body">
+          <pre class="config-pre">{{ configText }}</pre>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast -->
+    <transition name="toast">
+      <div v-if="toast" class="toast" :class="'toast-' + toast.type">{{ toast.msg }}</div>
+    </transition>
+  </div>
+</template>
+
+<style scoped>
+.loading { height: 100%; display: flex; align-items: center; justify-content: center; color: var(--text-2); }
+
+.layout { height: 100%; display: flex; flex-direction: column; }
+
+/* 顶栏 */
+.topbar {
+  height: 62px; flex-shrink: 0;
+  display: flex; align-items: center; gap: 20px;
+  padding: 0 20px;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: center; gap: 10px; }
+.logo {
+  width: 34px; height: 34px; border-radius: 9px;
+  display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(135deg, #4f8cff, #7a5cff);
+  color: #fff; font-weight: 700; font-size: 16px;
+}
+.brand-name { font-weight: 600; font-size: 15px; line-height: 1.2; }
+.brand-sub { color: var(--text-2); font-size: 11px; }
+
+.status-chips { display: flex; align-items: center; gap: 8px; flex: 1; }
+.chip {
+  display: flex; align-items: center; gap: 6px;
+  padding: 4px 11px; border-radius: 20px;
+  background: var(--bg-3); border: 1px solid var(--border);
+  font-size: 12px; color: var(--text-2);
+}
+.chip.on { color: var(--green); border-color: rgba(53,195,125,.35); background: rgba(53,195,125,.08); }
+.chip .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.chip.rate { font-variant-numeric: tabular-nums; color: var(--text); }
+
+.top-actions { display: flex; align-items: center; gap: 10px; }
+
+/* 布局 */
+.body { flex: 1; display: flex; min-height: 0; }
+.sidebar {
+  width: 230px; flex-shrink: 0;
+  padding: 16px 12px;
+  border-right: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 14px;
+  overflow-y: auto;
+}
+.nav { display: flex; flex-direction: column; gap: 4px; }
+.nav-item {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 9px 12px; border-radius: 8px;
+  background: transparent; border: none; text-align: left; color: var(--text-2);
+}
+.nav-item:hover { background: var(--bg-3); color: var(--text); }
+.nav-item.active { background: rgba(79,140,255,.14); color: var(--accent); font-weight: 600; }
+.badge {
+  font-size: 11px; padding: 1px 7px; border-radius: 10px;
+  background: var(--bg-3); color: var(--text-2);
+}
+.nav-item.active .badge { background: rgba(79,140,255,.25); color: var(--accent); }
+
+.side-card { background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; }
+.side-title { font-size: 12px; color: var(--text-2); margin-bottom: 8px; }
+.kv { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; font-size: 12px; }
+.kv span { color: var(--text-2); flex-shrink: 0; }
+.kv b { font-weight: 500; text-align: right; word-break: break-all; }
+.switch-row { display: flex; align-items: center; justify-content: space-between; }
+.switch {
+  appearance: none; width: 38px; height: 21px; border-radius: 12px;
+  background: var(--bg-3); border: 1px solid var(--border); position: relative; cursor: pointer;
+  transition: background .2s;
+}
+.switch::after {
+  content: ''; position: absolute; top: 2px; left: 2px; width: 15px; height: 15px;
+  border-radius: 50%; background: #9aa3b8; transition: transform .2s, background .2s;
+}
+.switch:checked { background: var(--accent); border-color: var(--accent); }
+.switch:checked::after { transform: translateX(17px); background: #fff; }
+.hint { font-size: 12px; color: var(--text-2); margin-top: 8px; }
+
+/* 主区域 */
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.panel { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 18px 22px; gap: 14px; }
+.panel.scroll { overflow-y: auto; }
+.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0; }
+.panel-title { font-size: 17px; font-weight: 600; }
+.muted { color: var(--text-2); font-size: 12px; }
+.row { display: flex; align-items: center; }
+.row.gap { gap: 8px; }
+.mode-select { width: 120px; padding: 5px 8px; font-size: 13px; }
+
+/* 工具栏 */
+.toolbar { display: flex; align-items: center; gap: 8px; flex-shrink: 0; flex-wrap: wrap; }
+.tool-group { display: flex; align-items: center; gap: 6px; }
+.tool-label { font-size: 12px; color: var(--text-2); }
+.tool-select { width: 150px; padding: 4px 8px; font-size: 12px; }
+.tool-spacer { flex: 1; }
+button.toggle { background: transparent; color: var(--text-2); }
+button.toggle.on { color: var(--accent); border-color: rgba(79,140,255,.5); background: rgba(79,140,255,.1); }
+.test-progress { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.test-progress .tp-ok { color: var(--green); margin-left: 4px; }
+.test-progress .tp-fail { color: var(--red); margin-left: 4px; }
+.progress-bar { height: 4px; border-radius: 2px; background: var(--bg-3); overflow: hidden; flex-shrink: 0; }
+.progress-fill { height: 100%; background: var(--accent); transition: width .2s; }
+
+/* 节点列表 */
+.node-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 4px; }
+.empty { padding: 60px 20px; text-align: center; color: var(--text-2); display: flex; flex-direction: column; gap: 8px; align-items: center; }
+.empty-ico { font-size: 40px; opacity: .4; }
+
+.node {
+  display: flex; align-items: center; gap: 12px;
+  padding: 11px 14px;
+  background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius);
+  cursor: pointer; transition: border-color .15s, background .15s;
+}
+.node:hover { border-color: #3a4158; background: var(--bg-3); }
+.node.selected { border-color: var(--accent); background: rgba(79,140,255,.08); }
+.node.invalid { opacity: .6; }
+.node-rank { width: 22px; text-align: right; font-size: 11px; color: var(--text-2); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.node-name-line { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.node-name-line .node-name { flex: 0 1 auto; min-width: 0; }
+.delay-val, .speed-val { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0; }
+.delay-val { color: var(--text-2); min-width: 54px; text-align: right; }
+.speed-val { font-weight: 600; min-width: 70px; text-align: right; }
+.delay-val.good, .speed-val.good { color: var(--green); }
+.delay-val.mid, .speed-val.mid { color: var(--yellow); }
+.delay-val.slow, .speed-val.slow { color: #ff9b52; }
+.delay-val.bad { color: var(--red); }
+.node-radio {
+  width: 17px; height: 17px; border-radius: 50%; border: 2px solid #46506a;
+  display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+}
+.node.selected .node-radio { border-color: var(--accent); }
+.node-radio span { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); }
+.kind-tag {
+  flex-shrink: 0; min-width: 62px; text-align: center;
+  font-size: 11px; font-weight: 600; padding: 2px 7px;
+  border: 1px solid; border-radius: 5px; opacity: .95;
+}
+.node-main { flex: 1; min-width: 0; }
+.node-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.node-meta { color: var(--text-2); font-size: 12px; margin-top: 2px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.meta-tag { font-size: 10px; padding: 0 5px; border-radius: 3px; background: var(--bg-3); border: 1px solid var(--border); color: var(--text-2); }
+.meta-tag.src { color: var(--yellow); border-color: rgba(240,181,74,.35); }
+.delay { min-width: 62px; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; }
+.delay.good { color: var(--green); }
+.delay.mid { color: var(--yellow); }
+.delay.slow { color: #ff9b52; }
+.delay.bad { color: var(--red); }
+.node-actions { display: flex; gap: 4px; flex-shrink: 0; }
+
+/* 卡片表单 */
+.card { background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; flex-shrink: 0; }
+.card-title { font-weight: 600; margin-bottom: 12px; }
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.field { display: flex; flex-direction: column; gap: 5px; }
+.field label { font-size: 12px; color: var(--text-2); }
+.options-row { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+.check { display: flex; align-items: center; gap: 7px; font-size: 13px; cursor: pointer; }
+.check input { width: auto; }
+.source-row { display: flex; align-items: center; justify-content: space-between; padding: 8px 0; border-top: 1px solid var(--border); }
+.source-row:first-of-type { border-top: none; }
+
+/* 日志 */
+.log-box {
+  flex: 1; overflow-y: auto;
+  background: #0d0f14; border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 10px 12px;
+  font-family: "Cascadia Mono", "JetBrains Mono", Consolas, monospace; font-size: 12px;
+  user-select: text;
+}
+.log-line { display: flex; gap: 10px; padding: 2px 0; line-height: 1.5; }
+.log-time { color: #5b6478; flex-shrink: 0; }
+.log-level { width: 46px; flex-shrink: 0; font-weight: 600; }
+.log-msg { white-space: pre-wrap; word-break: break-all; }
+.lv-info .log-level { color: #5ea1ff; }
+.lv-warn .log-level { color: var(--yellow); }
+.lv-error .log-level { color: var(--red); }
+.lv-debug .log-level { color: #8b93a7; }
+
+/* 弹窗 */
+.modal-mask {
+  position: fixed; inset: 0; background: rgba(5,7,12,.6);
+  display: flex; align-items: center; justify-content: center; z-index: 50;
+}
+.modal {
+  width: 620px; max-width: calc(100vw - 60px); max-height: calc(100vh - 80px);
+  background: var(--bg-2); border: 1px solid var(--border); border-radius: 12px;
+  display: flex; flex-direction: column;
+}
+.modal.wide { width: 780px; }
+.modal-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--border); font-weight: 600; }
+.modal-body { padding: 16px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+.modal-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 18px; border-top: 1px solid var(--border); }
+.config-pre {
+  margin: 0; white-space: pre-wrap; word-break: break-all;
+  font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px;
+  color: #c4cbe0; user-select: text;
+}
+
+/* Toast */
+.toast {
+  position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
+  padding: 9px 20px; border-radius: 8px; z-index: 99;
+  background: var(--bg-3); border: 1px solid var(--border);
+  box-shadow: 0 8px 24px rgba(0,0,0,.4); font-size: 13px;
+}
+.toast-error { border-color: rgba(239,91,91,.5); color: #ff9d9d; }
+.toast-warn { border-color: rgba(240,181,74,.5); color: #ffd27d; }
+.toast-enter-active, .toast-leave-active { transition: opacity .2s, transform .2s; }
+.toast-enter-from, .toast-leave-to { opacity: 0; transform: translate(-50%, 8px); }
+</style>
