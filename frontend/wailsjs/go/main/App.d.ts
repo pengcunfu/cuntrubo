@@ -35,6 +35,8 @@ export function RemoveProfile(arg1:string):Promise<void>;
 
 export function RemoveSource(arg1:string):Promise<void>;
 
+export function ResetDirectDomains():Promise<void>;
+
 export function SelectProfile(arg1:string):Promise<void>;
 
 export function SetAutoSwitchBest(arg1:boolean):Promise<void>;
@@ -60,5 +62,7 @@ export function TestAllDelays():Promise<Record<string, engine.TestResult>>;
 export function TestDelay(arg1:string):Promise<number>;
 
 export function TestSpeed(arg1:string):Promise<number>;
+
+export function UpdateDirectDomains(arg1:Array<string>):Promise<void>;
 
 export function UpdateSettings(arg1:engine.Settings):Promise<void>;

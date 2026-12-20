@@ -66,6 +66,10 @@ export function RemoveSource(arg1) {
   return window['go']['main']['App']['RemoveSource'](arg1);
 }
 
+export function ResetDirectDomains() {
+  return window['go']['main']['App']['ResetDirectDomains']();
+}
+
 export function SelectProfile(arg1) {
   return window['go']['main']['App']['SelectProfile'](arg1);
 }
@@ -116,6 +120,10 @@ export function TestDelay(arg1) {
 
 export function TestSpeed(arg1) {
   return window['go']['main']['App']['TestSpeed'](arg1);
+}
+
+export function UpdateDirectDomains(arg1) {
+  return window['go']['main']['App']['UpdateDirectDomains'](arg1);
 }
 
 export function UpdateSettings(arg1) {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -91,32 +92,26 @@ func controlServer(eng *engine.Engine, store *engine.Store, stopFunc func()) {
 		} else {
 			list = store.Sorted()
 		}
+		// 批量延迟测试：走引擎的高并发延迟测试（与桌面端「全部测速」同一条路径）
+		settings := store.Settings()
+		results := make([]engine.TestResult, len(list))
+		conc := engine.TestConcurrencyForDelay(settings)
+		engine.RunPool(context.Background(), len(list), conc, func(i int) {
+			results[i] = eng.DelayTestResult(list[i].ID, true)
+		})
+		_ = eng.Results.Save()
 		outDelays := map[string]uint16{}
 		outErrs := map[string]string{}
-		var wg sync.WaitGroup
-		var lock sync.Mutex
-		sem := make(chan struct{}, 6)
-		for _, p := range list {
-			p := p
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				d, err := eng.DelayTest(p.ID)
-				lock.Lock()
-				defer lock.Unlock()
-				if err != nil {
-					outErrs[p.ID] = err.Error()
-				} else {
-					outDelays[p.ID] = d
-					mu.Lock()
-					delays[p.ID] = d
-					mu.Unlock()
-				}
-			}()
+		for _, res := range results {
+			if res.OK {
+				outDelays[res.ID] = uint16(res.DelayMs)
+				mu.Lock()
+				delays[res.ID] = uint16(res.DelayMs)
+				mu.Unlock()
+			} else if res.Err != "" {
+				outErrs[res.ID] = res.Err
+			}
 		}
-		wg.Wait()
 		json.NewEncoder(w).Encode(map[string]any{"delays": outDelays, "errors": outErrs})
 	})
 

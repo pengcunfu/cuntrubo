@@ -16,20 +16,20 @@ type Profile struct {
 	Port        int    `json:"port"`
 	UUID        string `json:"uuid,omitempty"`
 	Password    string `json:"password,omitempty"`
-	Method      string `json:"method,omitempty"`      // shadowsocks 加密方式
-	Flow        string `json:"flow,omitempty"`        // vless flow
-	AlterID     int    `json:"alter_id,omitempty"`    // vmess alterId
-	Security    string `json:"security,omitempty"`    // vmess 加密，auto / aes-128-gcm 等
-	TLS         bool   `json:"tls,omitempty"`         // vless / vmess 是否启用 TLS
-	SNI         string `json:"sni,omitempty"`         // TLS server_name
-	ALPN        string `json:"alpn,omitempty"`        // 逗号分隔，如 h2,http/1.1
-	Insecure    bool   `json:"insecure,omitempty"`    // 跳过证书校验
-	Fingerprint string `json:"fingerprint,omitempty"` // uTLS 指纹
-	PublicKey   string `json:"public_key,omitempty"`  // reality public_key
-	ShortID     string `json:"short_id,omitempty"`    // reality short_id
-	Network     string `json:"network,omitempty"`     // tcp / ws / grpc / h2
-	Path        string `json:"path,omitempty"`        // ws / h2 路径
-	Host        string `json:"host,omitempty"`        // ws / h2 Host
+	Method      string `json:"method,omitempty"`       // shadowsocks 加密方式
+	Flow        string `json:"flow,omitempty"`         // vless flow
+	AlterID     int    `json:"alter_id,omitempty"`     // vmess alterId
+	Security    string `json:"security,omitempty"`     // vmess 加密，auto / aes-128-gcm 等
+	TLS         bool   `json:"tls,omitempty"`          // vless / vmess 是否启用 TLS
+	SNI         string `json:"sni,omitempty"`          // TLS server_name
+	ALPN        string `json:"alpn,omitempty"`         // 逗号分隔，如 h2,http/1.1
+	Insecure    bool   `json:"insecure,omitempty"`     // 跳过证书校验
+	Fingerprint string `json:"fingerprint,omitempty"`  // uTLS 指纹
+	PublicKey   string `json:"public_key,omitempty"`   // reality public_key
+	ShortID     string `json:"short_id,omitempty"`     // reality short_id
+	Network     string `json:"network,omitempty"`      // tcp / ws / grpc / h2
+	Path        string `json:"path,omitempty"`         // ws / h2 路径
+	Host        string `json:"host,omitempty"`         // ws / h2 Host
 	ServiceName string `json:"service_name,omitempty"` // grpc service_name
 	ObfsType    string `json:"obfs_type,omitempty"`    // hysteria2 obfs
 	ObfsPass    string `json:"obfs_pass,omitempty"`
@@ -41,40 +41,48 @@ type Profile struct {
 
 // Settings 是应用设置。
 type Settings struct {
-	ListenAddr   string `json:"listen_addr"`   // 混合代理监听地址（HTTP + SOCKS5）
-	Mode         string `json:"mode"`          // rule / global
-	Selected     string `json:"selected"`      // 当前选中的节点 ID
-	SystemProxy  bool   `json:"system_proxy"`  // 桌面端：启动时自动设置系统代理
-	GitProxy     bool   `json:"git_proxy"`     // 启动时自动设置 Git 全局代理（git config --global http.proxy）
-	ClashAPI     bool   `json:"clash_api"`     // 是否开启 Clash API
-	ClashAPIAddr string `json:"clash_api_addr"` // Clash API 监听地址
-	ClashAPISecret string `json:"clash_api_secret"`
-	TestURL      string `json:"test_url"`       // 延迟测试 URL
-	SpeedTestURL string `json:"speed_test_url"` // 下行测速 URL（为空用默认 Cloudflare 测速地址）
-	LogLevel     string `json:"log_level"`
-	AutoStart    bool   `json:"auto_start"`
-	HideInvalid  bool   `json:"hide_invalid"`  // 隐藏测速失败的节点
-	SortBy       string `json:"sort_by"`       // 排序：default / delay / speed
-	AutoSwitchBest bool `json:"auto_switch_best"` // 定时测速并自动切换到最佳节点
-	AutoSwitchInterval int `json:"auto_switch_interval"` // 自动切换巡检间隔（分钟）
-	Theme        string `json:"theme"`         // 界面主题：light / dark
-	DirectDomains []string `json:"direct_domains"` // 直连域名后缀（内置 + 自定义）
+	ListenAddr           string   `json:"listen_addr"`    // 混合代理监听地址（HTTP + SOCKS5）
+	Mode                 string   `json:"mode"`           // rule / global
+	Selected             string   `json:"selected"`       // 当前选中的节点 ID
+	SystemProxy          bool     `json:"system_proxy"`   // 桌面端：启动时自动设置系统代理
+	GitProxy             bool     `json:"git_proxy"`      // 启动时自动设置 Git 全局代理（git config --global http.proxy）
+	ClashAPI             bool     `json:"clash_api"`      // 是否开启 Clash API
+	ClashAPIAddr         string   `json:"clash_api_addr"` // Clash API 监听地址
+	ClashAPISecret       string   `json:"clash_api_secret"`
+	TestURL              string   `json:"test_url"`               // 延迟测试 URL
+	SpeedTestURL         string   `json:"speed_test_url"`         // 下行测速 URL（为空用默认 Cloudflare 测速地址）
+	DelayTestConcurrency int      `json:"delay_test_concurrency"` // 延迟测速并发数（<=0 用默认值）
+	SpeedTestConcurrency int      `json:"speed_test_concurrency"` // 下行测速并发数（<=0 用默认值）
+	AutoDelayInterval    int      `json:"auto_delay_interval"`    // 后台实时延迟测试间隔（秒），0 表示关闭
+	LogLevel             string   `json:"log_level"`
+	AutoStart            bool     `json:"auto_start"`
+	AutoLaunch           bool     `json:"auto_launch"`          // 开机自启动（随系统启动）
+	SilentStart          bool     `json:"silent_start"`         // 静默启动（启动时不显示主窗口）
+	HideInvalid          bool     `json:"hide_invalid"`         // 隐藏测速失败的节点
+	SortBy               string   `json:"sort_by"`              // 排序：default / delay / speed
+	AutoSwitchBest       bool     `json:"auto_switch_best"`     // 定时测速并自动切换到最佳节点
+	AutoSwitchInterval   int      `json:"auto_switch_interval"` // 自动切换巡检间隔（分钟）
+	Theme                string   `json:"theme"`                // 界面主题：light / dark
+	DirectDomains        []string `json:"direct_domains"`       // 直连域名后缀（内置 + 自定义）
 }
 
 // DefaultSettings 返回默认设置。
 func DefaultSettings() Settings {
 	return Settings{
-		ListenAddr:   "127.0.0.1:7890",
-		Mode:         "rule",
-		ClashAPI:     true,
-		ClashAPIAddr: "127.0.0.1:9090",
-		TestURL:      "https://www.gstatic.com/generate_204",
-		SpeedTestURL: DefaultSpeedTestURL,
-		LogLevel:     "info",
-		SortBy:       "default",
-		AutoSwitchInterval: 10,
-		Theme:        "light",
-		DirectDomains: BuiltinDirectDomains(),
+		ListenAddr:           "127.0.0.1:7890",
+		Mode:                 "rule",
+		ClashAPI:             true,
+		ClashAPIAddr:         "127.0.0.1:9090",
+		TestURL:              "https://www.gstatic.com/generate_204",
+		SpeedTestURL:         DefaultSpeedTestURL,
+		DelayTestConcurrency: DefaultDelayTestConcurrency,
+		SpeedTestConcurrency: DefaultSpeedTestConcurrency,
+		AutoDelayInterval:    DefaultAutoDelayInterval,
+		LogLevel:             "info",
+		SortBy:               "default",
+		AutoSwitchInterval:   10,
+		Theme:                "light",
+		DirectDomains:        BuiltinDirectDomains(),
 	}
 }
 
@@ -112,6 +120,14 @@ func (s *Store) load() error {
 	}
 	if b, err := os.ReadFile(s.settingsPath()); err == nil {
 		_ = json.Unmarshal(b, &s.settings)
+		// 旧版本设置文件里没有 auto_delay_interval 字段：视为未配置，启用默认间隔；
+		// 显式写入的 0 表示用户关闭了后台实时延迟刷新。
+		var raw map[string]json.RawMessage
+		if json.Unmarshal(b, &raw) == nil {
+			if _, ok := raw["auto_delay_interval"]; !ok {
+				s.settings.AutoDelayInterval = DefaultAutoDelayInterval
+			}
+		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -127,6 +143,15 @@ func (s *Store) load() error {
 	}
 	if s.settings.SpeedTestURL == "" {
 		s.settings.SpeedTestURL = DefaultSpeedTestURL
+	}
+	if s.settings.DelayTestConcurrency <= 0 {
+		s.settings.DelayTestConcurrency = DefaultDelayTestConcurrency
+	}
+	if s.settings.SpeedTestConcurrency <= 0 {
+		s.settings.SpeedTestConcurrency = DefaultSpeedTestConcurrency
+	}
+	if s.settings.AutoDelayInterval < 0 {
+		s.settings.AutoDelayInterval = DefaultAutoDelayInterval
 	}
 	if s.settings.LogLevel == "" {
 		s.settings.LogLevel = "info"

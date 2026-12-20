@@ -118,6 +118,8 @@ type Engine struct {
 	OnLog func(LogEntry)
 	// OnState 状态变化时回调（可选）。
 	OnState func(Status)
+	// OnDelayUpdate 后台实时延迟刷新完成后回调（可选），参数为本次全部节点的延迟结果。
+	OnDelayUpdate func(map[string]TestResult)
 	// LogOutput: "" 或 "stderr" 输出到 stderr；文件路径则写入文件（同时仍回调 OnLog）。
 	LogOutput string
 	// Results 测速结果持久化存储。
@@ -137,7 +139,9 @@ type Engine struct {
 	prevDown  int64
 	watchStop chan struct{}
 
-	autoStop chan struct{}
+	autoStop  chan struct{}
+	delayStop chan struct{}
+	delayMu   sync.Mutex // 串行化 TestDelays 批次（后台实时刷新与自动切换巡检）
 }
 
 // NewEngine 创建引擎。
@@ -235,6 +239,10 @@ func (e *Engine) startLocked() error {
 	e.autoStop = make(chan struct{})
 	go e.watchAutoSwitch(e.autoStop)
 
+	// 启动后台实时延迟刷新（设置关闭时循环空转）
+	e.delayStop = make(chan struct{})
+	go e.watchAutoDelay(e.delayStop)
+
 	e.emitStateLocked()
 	return nil
 }
@@ -254,6 +262,10 @@ func (e *Engine) stopLocked() error {
 	if e.autoStop != nil {
 		close(e.autoStop)
 		e.autoStop = nil
+	}
+	if e.delayStop != nil {
+		close(e.delayStop)
+		e.delayStop = nil
 	}
 	instance := e.instance
 	cancel := e.cancel

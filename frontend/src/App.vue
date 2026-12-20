@@ -1,17 +1,20 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import * as api from '../wailsjs/go/main/App.js'
-import { EventsOn, WindowSetLightTheme, WindowSetDarkTheme, WindowSetBackgroundColour } from '../wailsjs/runtime/runtime.js'
+import { EventsOn, WindowSetLightTheme, WindowSetDarkTheme, WindowSetBackgroundColour, BrowserOpenURL, ClipboardSetText } from '../wailsjs/runtime/runtime.js'
+import appIcon from './assets/appicon.svg'
 
 // ---------- 状态 ----------
 const state = ref(null)
 const logs = ref([])
 const testProgress = ref(null) // 批量测速进度
 const tabs = [
-  { key: 'nodes', label: '节点' },
-  { key: 'sub', label: '订阅 / 导入' },
-  { key: 'settings', label: '设置' },
-  { key: 'logs', label: '日志' },
+  { key: 'nodes', label: '节点', icon: 'ri-server-line' },
+  { key: 'sub', label: '订阅 / 导入', icon: 'ri-rss-line' },
+  { key: 'rules', label: '规则', icon: 'ri-route-line' },
+  { key: 'settings', label: '设置', icon: 'ri-settings-3-line' },
+  { key: 'logs', label: '日志', icon: 'ri-file-list-3-line' },
+  { key: 'about', label: '关于', icon: 'ri-information-line' },
 ]
 const tab = ref('nodes')
 const toast = ref(null)
@@ -79,6 +82,15 @@ const selectedId = computed(() => state.value?.status?.selected || '')
 const totalCount = computed(() => state.value?.total ?? profiles.value.length)
 const testing = computed(() => !!testProgress.value?.running)
 const autoSwitchOn = computed(() => !!settings.value.auto_switch_best)
+// 两级进度：延迟阶段按 Done/Total 折算 0~60%，下行阶段按 SpeedDone/OK 折算 60~100%
+const testProgressWidth = computed(() => {
+  const p = testProgress.value
+  if (!p || !p.total) return 0
+  const delayPart = Math.min(p.done / p.total, 1) * 60
+  const okCount = p.ok || 0
+  const speedPart = okCount ? Math.min((p.speed_done || 0) / okCount, 1) * 40 : 0
+  return Math.min(delayPart + speedPart, 100)
+})
 
 // 节点视图中的测速结果（id -> TestResult）
 const resultMap = computed(() => {
@@ -93,6 +105,18 @@ const resultMap = computed(() => {
 let logOff = null
 let stateOff = null
 let testOff = null
+let delayOff = null
+// 后台实时延迟刷新：后端只测延迟（几乎不耗流量），完成后推送全部节点的延迟结果
+function applyDelayResults(results) {
+  if (!state.value || !results) return
+  let changed = false
+  for (const vp of state.value.profiles || []) {
+    const r = results[vp.id]
+    if (r) { vp.result = r; changed = true }
+  }
+  // 排序 / 隐藏失效依赖后端重建视图
+  if (changed && (hideInvalid.value || sortBy.value !== 'default')) refresh()
+}
 onMounted(async () => {
   await refresh()
   try {
@@ -109,11 +133,13 @@ onMounted(async () => {
   testOff = EventsOn('test-progress', (p) => {
     testProgress.value = p
   })
+  delayOff = EventsOn('delay-update', applyDelayResults)
 })
 onUnmounted(() => {
   if (logOff) logOff()
   if (stateOff) stateOff()
   if (testOff) testOff()
+  if (delayOff) delayOff()
   if (connTimer) { clearInterval(connTimer); connTimer = null }
 })
 
@@ -156,16 +182,6 @@ async function toggleGitProxy() {
   await refresh()
 }
 
-async function changeMode(e) {
-  try {
-    await api.SetMode(e.target.value)
-    notify('模式已切换')
-  } catch (err) {
-    notify(String(err), 'error')
-  }
-  await refresh()
-}
-
 // ---------- 节点 ----------
 async function selectNode(p) {
   try {
@@ -203,7 +219,7 @@ async function testSpeedOne(p) {
 async function testAll() {
   if (!running.value) return notify('请先启动代理', 'warn')
   if (testing.value) return
-  testProgress.value = { total: totalCount.value, done: 0, ok: 0, failed: 0, running: true, results: [] }
+  testProgress.value = { total: totalCount.value, done: 0, ok: 0, failed: 0, speed_done: 0, speed_ok: 0, running: true, results: [] }
   try {
     await api.TestAllDelays()
     notify('测速完成')
@@ -394,10 +410,10 @@ async function removeSource(s) {
 
 // ---------- 设置 ----------
 const settingsForm = ref(null)
-const directText = ref('')
 async function saveSettings() {
   const s = { ...settingsForm.value }
-  s.direct_domains = directText.value.split(/\s+/).map(x => x.trim()).filter(Boolean)
+  // 直连域名已在「规则」页单独维护，保存设置时沿用当前值，避免覆盖
+  s.direct_domains = settings.value.direct_domains || []
   try {
     await api.UpdateSettings(s)
     notify('设置已保存')
@@ -408,16 +424,81 @@ async function saveSettings() {
 }
 function syncSettingsForm() {
   settingsForm.value = { ...settings.value }
-  directText.value = (settings.value.direct_domains || []).join('\n')
+}
+// ---------- 规则 ----------
+const rulesDirectText = ref('')
+const rulesSaving = ref(false)
+function syncRulesForm() {
+  rulesDirectText.value = (settings.value.direct_domains || []).join('\n')
+}
+async function setMode(mode) {
+  if (status.value.mode === mode) return
+  try {
+    await api.SetMode(mode)
+    notify('已切换到' + ({ rule: '规则模式', global: '全局模式', direct: '直连模式' }[mode] || mode))
+  } catch (err) {
+    notify(String(err), 'error')
+  }
+  await refresh()
+}
+async function saveDirectDomains() {
+  const domains = rulesDirectText.value.split(/\s+/).map(x => x.trim()).filter(Boolean)
+  rulesSaving.value = true
+  try {
+    await api.UpdateDirectDomains(domains)
+    notify('规则已保存')
+    await refresh()
+  } catch (e) {
+    notify(String(e), 'error')
+  } finally {
+    rulesSaving.value = false
+  }
+  syncRulesForm()
+}
+async function resetDirectDomains() {
+  rulesSaving.value = true
+  try {
+    await api.ResetDirectDomains()
+    notify('已恢复默认直连域名')
+    await refresh()
+  } catch (e) {
+    notify(String(e), 'error')
+  } finally {
+    rulesSaving.value = false
+  }
+  syncRulesForm()
 }
 function switchTab(key) {
   tab.value = key
   if (key === 'settings') syncSettingsForm()
+  if (key === 'rules') syncRulesForm()
 }
 onMounted(async () => {
   await refresh()
   syncSettingsForm()
+  syncRulesForm()
 })
+
+// ---------- 关于 ----------
+const about = computed(() => {
+  const v = state.value?.version || '-'
+  return {
+    name: 'cuntrubo',
+    version: v,
+    core: state.value?.core_version || '-',
+    dataDir: state.value?.data_dir || '-',
+    desc: '基于 sing-box 引擎的简易代理客户端，支持 VLESS / VMess / Trojan / Shadowsocks / Hysteria2 / TUIC / AnyTLS 等协议。',
+  }
+})
+function copyText(text) {
+  if (!text || text === '-') return
+  ClipboardSetText(text)
+    .then(() => notify('已复制'))
+    .catch(() => notify('复制失败', 'error'))
+}
+function openURL(url) {
+  BrowserOpenURL(url)
+}
 
 // ---------- 日志 ----------
 const logBox = ref(null)
@@ -567,76 +648,22 @@ function kindColor(t) {
   <div v-if="!state" class="loading">加载中…</div>
 
   <div v-else class="layout">
-    <!-- 顶栏 -->
-    <header class="topbar">
-      <div class="brand">
-        <span class="logo">村</span>
-        <div class="brand-name">cuntrubo</div>
-      </div>
-
-      <div class="status-chips">
-        <div class="chip" :class="{ on: running }">
-          <span class="dot"></span>{{ running ? '运行中' : '已停止' }}
-        </div>
-        <div v-if="running" class="chip rate">↑ {{ fmtRate(status.traffic?.up_rate) }}</div>
-        <div v-if="running" class="chip rate">↓ {{ fmtRate(status.traffic?.down_rate) }}</div>
-        <button v-if="running" class="chip chip-btn" @click="openConnections" title="查看连接详情">
-          连接 {{ status.traffic?.connections || 0 }} <span class="chev">›</span>
+    <!-- 侧栏 -->
+    <aside class="sidebar">
+      <nav class="nav">
+        <button v-for="t in tabs" :key="t.key" class="nav-item" :class="{ active: tab === t.key }" @click="switchTab(t.key)">
+          <span class="nav-main">
+            <i :class="t.icon" class="nav-ico"></i>
+            <span class="nav-label">{{ t.label }}</span>
+          </span>
+          <span v-if="t.key === 'nodes'" class="badge">{{ profiles.length }}</span>
         </button>
-      </div>
+      </nav>
+      <div class="side-foot" @click="switchTab('about')" title="关于 cuntrubo">v{{ state.version }}</div>
+    </aside>
 
-      <div class="top-actions">
-        <button class="ghost small" :title="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'" @click="toggleTheme">
-          {{ theme === 'dark' ? '☀ 浅色' : '☾ 深色' }}
-        </button>
-        <button class="ghost small" @click="openConfig">查看配置</button>
-        <button v-if="running" class="danger" :disabled="busy" @click="toggleProxy">停止代理</button>
-        <button v-else class="primary" :disabled="busy" @click="toggleProxy">启动代理</button>
-      </div>
-    </header>
-
-    <div class="body">
-      <!-- 侧栏 -->
-      <aside class="sidebar">
-        <nav class="nav">
-          <button v-for="t in tabs" :key="t.key" class="nav-item" :class="{ active: tab === t.key }" @click="switchTab(t.key)">
-            {{ t.label }}
-            <span v-if="t.key === 'nodes'" class="badge">{{ profiles.length }}</span>
-          </button>
-        </nav>
-
-        <div class="side-card">
-          <div class="side-title">运行状态</div>
-          <div class="kv"><span>混合代理</span><b>{{ settings.listen_addr }}</b></div>
-          <div class="kv"><span>当前节点</span><b>{{ status.selected_name || '自动' }}</b></div>
-          <div class="kv"><span>模式</span><b>{{ status.mode }}</b></div>
-          <div class="kv"><span>累计流量</span><b>↑{{ fmtBytes(status.traffic?.up_total) }} ↓{{ fmtBytes(status.traffic?.down_total) }}</b></div>
-        </div>
-
-        <div class="side-card">
-          <div class="side-title">系统代理</div>
-          <label class="switch-row">
-            <span>{{ settings.system_proxy ? '已开启' : '已关闭' }}</span>
-            <input type="checkbox" class="switch" :checked="settings.system_proxy" @change="toggleSysProxy">
-          </label>
-          <div class="hint">监听于 {{ settings.listen_addr }}</div>
-        </div>
-
-        <div class="side-card">
-          <div class="side-title">Git 代理</div>
-          <label class="switch-row">
-            <span>{{ settings.git_proxy ? '已开启' : '已关闭' }}</span>
-            <input type="checkbox" class="switch" :checked="settings.git_proxy" @change="toggleGitProxy">
-          </label>
-          <div class="hint">
-            <template v-if="state.git_proxy">git config --global → {{ state.git_proxy_url }}</template>
-            <template v-else>git config --global http.proxy / https.proxy</template>
-          </div>
-        </div>
-      </aside>
-
-      <!-- 主区域 -->
-      <main class="main">
+    <!-- 主区域 -->
+    <main class="main">
         <!-- 节点页 -->
         <section v-if="tab === 'nodes'" class="panel">
           <div class="panel-head">
@@ -645,11 +672,6 @@ function kindColor(t) {
               <span class="muted">{{ profiles.length }}<template v-if="hideInvalid || sortBy !== 'default'"> / {{ totalCount }}</template> 个</span>
             </div>
             <div class="row gap">
-              <select class="mode-select" :value="status.mode" @change="changeMode" title="路由模式">
-                <option value="rule">规则模式</option>
-                <option value="global">全局模式</option>
-                <option value="direct">直连模式</option>
-              </select>
               <button class="small primary" @click="openAdd">+ 添加节点</button>
             </div>
           </div>
@@ -672,16 +694,22 @@ function kindColor(t) {
             <div class="tool-spacer"></div>
             <template v-if="testing">
               <span class="test-progress">
-                测速中 {{ testProgress.done }}/{{ testProgress.total }}
-                <span class="tp-ok">✓{{ testProgress.ok }}</span>
-                <span class="tp-fail">✗{{ testProgress.failed }}</span>
+                <template v-if="testProgress.done < testProgress.total">
+                  延迟测速 {{ testProgress.done }}/{{ testProgress.total }}
+                  <span class="tp-ok">✓{{ testProgress.ok }}</span>
+                  <span class="tp-fail">✗{{ testProgress.failed }}</span>
+                </template>
+                <template v-else>
+                  下行测速 {{ testProgress.speed_done }}/{{ testProgress.ok }}
+                  <span class="tp-ok">✓{{ testProgress.speed_ok }}</span>
+                </template>
               </span>
               <button class="small ghost danger" @click="cancelTest">停止</button>
             </template>
             <button v-else class="small" :disabled="!running || busy" @click="testAll" title="延迟 + 下行速度测试全部节点">全部测速</button>
           </div>
           <div v-if="testing" class="progress-bar">
-            <div class="progress-fill" :style="{ width: (testProgress.total ? (testProgress.done / testProgress.total * 100) : 0) + '%' }"></div>
+            <div class="progress-fill" :style="{ width: testProgressWidth + '%' }"></div>
           </div>
 
           <div class="node-list">
@@ -714,9 +742,9 @@ function kindColor(t) {
                 </div>
               </div>
               <div class="node-actions" @click.stop>
-                <button class="small ghost" :disabled="!running" @click="testOne(vp)" title="测延迟+速度">测速</button>
-                <button class="small ghost" @click="openEdit(vp)">编辑</button>
-                <button class="small ghost danger" @click="removeNode(vp)" title="删除">✕</button>
+                <button class="small ghost icon-btn" :disabled="!running" @click="testOne(vp)" title="测延迟+速度"><i class="ri-speed-up-line"></i></button>
+                <button class="small ghost icon-btn" @click="openEdit(vp)" title="编辑"><i class="ri-edit-line"></i></button>
+                <button class="small ghost icon-btn danger" @click="removeNode(vp)" title="删除"><i class="ri-delete-bin-line"></i></button>
               </div>
             </div>
           </div>
@@ -800,11 +828,25 @@ anytls://密码@host:443?…"></textarea>
                 <label>自动切换巡检间隔（分钟）</label>
                 <input v-model.number="settingsForm.auto_switch_interval" type="number" min="1" max="1440">
               </div>
+              <div class="field">
+                <label>延迟测速并发数</label>
+                <input v-model.number="settingsForm.delay_test_concurrency" type="number" min="1" max="512">
+              </div>
+              <div class="field">
+                <label>下行测速并发数</label>
+                <input v-model.number="settingsForm.speed_test_concurrency" type="number" min="1" max="512">
+              </div>
+              <div class="field">
+                <label>后台实时延迟刷新间隔（秒，0 关闭）</label>
+                <input v-model.number="settingsForm.auto_delay_interval" type="number" min="0" max="3600">
+              </div>
             </div>
             <div class="options-row">
               <label class="check"><input type="checkbox" v-model="settingsForm.system_proxy"> 启动代理时自动设置系统代理</label>
               <label class="check"><input type="checkbox" v-model="settingsForm.git_proxy"> 启动代理时自动设置 Git 代理（git config --global http.proxy / https.proxy）</label>
               <label class="check"><input type="checkbox" v-model="settingsForm.auto_start"> 启动应用时自动运行代理</label>
+              <label class="check"><input type="checkbox" v-model="settingsForm.auto_launch"> 开机自启动（随系统登录自动运行本程序）</label>
+              <label class="check"><input type="checkbox" v-model="settingsForm.silent_start"> 静默启动（启动时不显示主窗口，仅在系统托盘运行）</label>
               <label class="check"><input type="checkbox" v-model="settingsForm.auto_switch_best"> 自动切换最佳节点（定时巡检，选速度/延迟最优的节点）</label>
               <label class="check"><input type="checkbox" v-model="settingsForm.hide_invalid"> 隐藏测速失效的节点</label>
               <label class="check"><input type="checkbox" v-model="settingsForm.clash_api"> 开启 Clash API（供第三方面板使用）</label>
@@ -821,16 +863,46 @@ anytls://密码@host:443?…"></textarea>
             </div>
           </div>
 
-          <div class="card">
-            <div class="card-title">规则模式直连域名（每行一个后缀）</div>
-            <textarea v-model="directText" rows="10" spellcheck="false"></textarea>
-            <div class="hint" style="margin-top:8px">规则模式下匹配这些域名后缀的流量直连；IP 为私有地址的连接也会直连。</div>
-          </div>
-
           <div class="row">
             <button class="primary" @click="saveSettings">保存设置</button>
             <button class="ghost" @click="syncSettingsForm">重置</button>
             <button class="ghost" @click="api.OpenDataDir()">打开数据目录</button>
+          </div>
+        </section>
+
+        <!-- 规则页 -->
+        <section v-if="tab === 'rules'" class="panel scroll">
+          <div class="panel-head">
+            <div class="panel-title">规则</div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">路由模式</div>
+            <div class="rule-modes">
+              <button class="rule-mode" :class="{ active: status.mode === 'rule' }" @click="setMode('rule')">
+                <b>规则模式</b>
+                <span>国内域名与私有地址直连，其余流量走当前节点</span>
+              </button>
+              <button class="rule-mode" :class="{ active: status.mode === 'global' }" @click="setMode('global')">
+                <b>全局模式</b>
+                <span>除私有地址外全部流量走当前节点</span>
+              </button>
+              <button class="rule-mode" :class="{ active: status.mode === 'direct' }" @click="setMode('direct')">
+                <b>直连模式</b>
+                <span>全部流量直连，不使用节点</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">直连域名（每行一个后缀）</div>
+            <textarea v-model="rulesDirectText" rows="12" spellcheck="false"></textarea>
+            <div class="hint" style="margin-top:8px">规则模式下匹配这些域名后缀的流量直连；IP 为私有地址的连接也会直连。仅规则模式生效。</div>
+            <div class="row gap" style="margin-top:12px">
+              <button class="primary" :disabled="rulesSaving" @click="saveDirectDomains">保存规则</button>
+              <button class="ghost" :disabled="rulesSaving" @click="resetDirectDomains">恢复默认</button>
+              <button class="ghost" :disabled="rulesSaving" @click="syncRulesForm">重置</button>
+            </div>
           </div>
         </section>
 
@@ -860,8 +932,105 @@ anytls://密码@host:443?…"></textarea>
             <div v-if="filteredLogs.length === 0" class="muted" style="padding:20px">暂无日志</div>
           </div>
         </section>
-      </main>
-    </div>
+
+        <!-- 关于页 -->
+        <section v-if="tab === 'about'" class="panel scroll">
+          <div class="panel-head">
+            <div class="panel-title">关于</div>
+          </div>
+
+          <div class="card about-hero">
+            <img class="about-logo" :src="appIcon" alt="cuntrubo">
+            <div class="about-head">
+              <div class="about-name">{{ about.name }} <span class="about-ver">v{{ about.version }}</span></div>
+              <div class="about-desc">{{ about.desc }}</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">版本信息</div>
+            <div class="about-rows">
+              <div class="about-row"><span>应用版本</span><b>v{{ about.version }}</b></div>
+              <div class="about-row"><span>代理内核</span><b>sing-box {{ about.core }}</b></div>
+              <div class="about-row">
+                <span>数据目录</span>
+                <b class="mono about-path" :title="about.dataDir">{{ about.dataDir }}</b>
+                <button class="small ghost" @click="copyText(about.dataDir)">复制</button>
+                <button class="small ghost" @click="api.OpenDataDir()">打开</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">相关链接</div>
+            <div class="about-links">
+              <button class="small" @click="openURL('https://sing-box.sagernet.org/')">sing-box 文档</button>
+              <button class="small" @click="openURL('https://github.com/SagerNet/sing-box')">sing-box 源码</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">系统托盘</div>
+            <div class="hint" style="line-height:1.7">
+              关闭窗口后程序会隐藏到系统托盘继续运行，代理不会中断。<br>
+              托盘图标：<b>蓝色</b> = 代理运行中，<b>灰色</b> = 已停止。<br>
+              单击托盘图标或右键选择「显示主窗口」可重新打开；右键菜单可直接启动/停止代理、切换系统代理与 Git 代理；选择「退出」才会真正退出并清理系统代理。
+            </div>
+          </div>
+        </section>
+    </main>
+
+    <!-- 右侧信息栏（仅节点页显示） -->
+    <aside v-if="tab === 'nodes'" class="rightbar">
+      <div class="side-card status-card">
+        <div class="status-top">
+          <div class="chip" :class="{ on: running }">
+            <span class="dot"></span>{{ running ? '运行中' : '已停止' }}
+          </div>
+          <button class="ghost small icon-btn" :title="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'" @click="toggleTheme">
+            <i :class="theme === 'dark' ? 'ri-sun-line' : 'ri-moon-line'"></i>
+          </button>
+        </div>
+        <div v-if="running" class="rate-row">
+          <div class="chip rate">↑ {{ fmtRate(status.traffic?.up_rate) }}</div>
+          <div class="chip rate">↓ {{ fmtRate(status.traffic?.down_rate) }}</div>
+        </div>
+        <button v-if="running" class="chip chip-btn conn-btn" @click="openConnections" title="查看连接详情">
+          连接 {{ status.traffic?.connections || 0 }} <span class="chev">›</span>
+        </button>
+        <div class="kv first"><span>混合代理</span><b>{{ settings.listen_addr }}</b></div>
+        <div class="kv"><span>当前节点</span><b>{{ status.selected_name || '自动' }}</b></div>
+        <div class="kv"><span>模式</span><b>{{ status.mode }}</b></div>
+        <div class="kv"><span>累计流量</span><b>↑{{ fmtBytes(status.traffic?.up_total) }} ↓{{ fmtBytes(status.traffic?.down_total) }}</b></div>
+      </div>
+
+      <div class="side-actions">
+        <button v-if="running" class="danger small" :disabled="busy" @click="toggleProxy">停止代理</button>
+        <button v-else class="primary small" :disabled="busy" @click="toggleProxy">启动代理</button>
+        <button class="ghost small" @click="openConfig">查看配置</button>
+      </div>
+
+      <div class="side-card">
+        <div class="side-title">系统代理</div>
+        <label class="switch-row">
+          <span>{{ settings.system_proxy ? '已开启' : '已关闭' }}</span>
+          <input type="checkbox" class="switch" :checked="settings.system_proxy" @change="toggleSysProxy">
+        </label>
+        <div class="hint">监听于 {{ settings.listen_addr }}</div>
+      </div>
+
+      <div class="side-card">
+        <div class="side-title">Git 代理</div>
+        <label class="switch-row">
+          <span>{{ settings.git_proxy ? '已开启' : '已关闭' }}</span>
+          <input type="checkbox" class="switch" :checked="settings.git_proxy" @change="toggleGitProxy">
+        </label>
+        <div class="hint">
+          <template v-if="state.git_proxy">git config --global → {{ state.git_proxy_url }}</template>
+          <template v-else>git config --global http.proxy / https.proxy</template>
+        </div>
+      </div>
+    </aside>
 
     <!-- 节点编辑弹窗 -->
     <div v-if="showEditor" class="modal-mask" @click.self="showEditor = false">
@@ -1129,26 +1298,18 @@ anytls://密码@host:443?…"></textarea>
 <style scoped>
 .loading { height: 100%; display: flex; align-items: center; justify-content: center; color: var(--text-2); }
 
-.layout { height: 100%; display: flex; flex-direction: column; }
+.layout { height: 100%; display: flex; }
 
-/* 顶栏 */
-.topbar {
-  height: 62px; flex-shrink: 0;
-  display: flex; align-items: center; gap: 20px;
-  padding: 0 20px;
-  background: var(--bg-2);
-  border-bottom: 1px solid var(--border);
-}
-.brand { display: flex; align-items: center; gap: 10px; }
-.logo {
-  width: 34px; height: 34px; border-radius: 9px;
-  display: flex; align-items: center; justify-content: center;
-  background: linear-gradient(135deg, #4f8cff, #7a5cff);
-  color: #fff; font-weight: 700; font-size: 16px;
-}
-.brand-name { font-weight: 600; font-size: 15px; line-height: 1.2; }
+/* 状态卡 */
+.status-card { display: flex; flex-direction: column; }
+.status-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.rate-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.rate-row .chip { flex: 1; justify-content: center; }
+.conn-btn { width: 100%; justify-content: center; margin-bottom: 8px; }
+.kv.first { border-top: 1px solid var(--border); margin-top: 2px; padding-top: 8px; }
+.side-actions { display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
+.side-actions button { width: 100%; padding: 7px 14px; font-size: 13px; border-radius: 7px; }
 
-.status-chips { display: flex; align-items: center; gap: 8px; flex: 1; }
 .chip {
   display: flex; align-items: center; gap: 6px;
   padding: 4px 11px; border-radius: 20px;
@@ -1162,17 +1323,54 @@ button.chip-btn { cursor: pointer; font: inherit; font-size: 12px; transition: b
 button.chip-btn:hover { background: var(--hover-bg); border-color: var(--border-hover); color: var(--text); }
 .chip-btn .chev { color: var(--text-2); font-size: 13px; line-height: 1; }
 
-.top-actions { display: flex; align-items: center; gap: 10px; }
-
 /* 布局 */
-.body { flex: 1; display: flex; min-height: 0; }
 .sidebar {
   width: 230px; flex-shrink: 0;
-  padding: 16px 12px;
+  padding: 14px 12px;
   border-right: 1px solid var(--border);
-  display: flex; flex-direction: column; gap: 14px;
+  display: flex; flex-direction: column; gap: 12px;
+  overflow: hidden;
+}
+.side-foot {
+  margin-top: auto; padding: 6px 4px; font-size: 12px; color: var(--text-2);
+  font-variant-numeric: tabular-nums; cursor: pointer; border-radius: 6px;
+}
+.side-foot:hover { color: var(--accent); }
+/* 关于页 */
+.about-hero { display: flex; align-items: center; gap: 16px; }
+.about-logo { width: 64px; height: 64px; flex-shrink: 0; }
+.about-head { min-width: 0; }
+.about-name { font-size: 20px; font-weight: 600; display: flex; align-items: baseline; gap: 8px; }
+.about-ver { font-size: 13px; font-weight: 500; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.about-desc { margin-top: 6px; font-size: 13px; color: var(--text-2); line-height: 1.6; }
+.about-rows { display: flex; flex-direction: column; gap: 2px; }
+.about-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: 13px; border-top: 1px solid var(--border); }
+.about-row:first-child { border-top: none; }
+.about-row > span { color: var(--text-2); width: 88px; flex-shrink: 0; }
+.about-row > b { font-weight: 500; }
+.about-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; user-select: text; }
+.about-links { display: flex; gap: 8px; flex-wrap: wrap; }
+/* 规则页 */
+.rule-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.rule-mode {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
+  padding: 12px 14px; text-align: left; background: var(--bg-2);
+  border: 1px solid var(--border); border-radius: var(--radius);
+}
+.rule-mode:hover { border-color: var(--border-hover); background: var(--bg-3); }
+.rule-mode.active { border-color: var(--accent); background: var(--accent-soft); }
+.rule-mode.active b { color: var(--accent); }
+.rule-mode b { font-weight: 600; font-size: 13px; }
+.rule-mode span { font-size: 12px; color: var(--text-2); line-height: 1.5; }
+/* 右侧信息栏 */
+.rightbar {
+  width: 230px; flex-shrink: 0;
+  padding: 14px 12px;
+  border-left: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 12px;
   overflow-y: auto;
 }
+.rightbar .side-card { flex-shrink: 0; }
 .nav { display: flex; flex-direction: column; gap: 4px; }
 .nav-item {
   display: flex; align-items: center; justify-content: space-between;
@@ -1181,13 +1379,16 @@ button.chip-btn:hover { background: var(--hover-bg); border-color: var(--border-
 }
 .nav-item:hover { background: var(--bg-3); color: var(--text); }
 .nav-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.nav-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.nav-ico { font-size: 17px; line-height: 1; flex-shrink: 0; }
+.nav-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .badge {
   font-size: 11px; padding: 1px 7px; border-radius: 10px;
   background: var(--bg-3); color: var(--text-2);
 }
 .nav-item.active .badge { background: var(--accent-soft-strong); color: var(--accent); }
 
-.side-card { background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; }
+.side-card { background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; }
 .side-title { font-size: 12px; color: var(--text-2); margin-bottom: 8px; }
 .kv { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; font-size: 12px; }
 .kv span { color: var(--text-2); flex-shrink: 0; }
@@ -1215,7 +1416,6 @@ button.chip-btn:hover { background: var(--hover-bg); border-color: var(--border-
 .muted { color: var(--text-2); font-size: 12px; }
 .row { display: flex; align-items: center; }
 .row.gap { gap: 8px; }
-.mode-select { width: 120px; padding: 5px 8px; font-size: 13px; }
 
 /* 工具栏 */
 .toolbar { display: flex; align-items: center; gap: 8px; flex-shrink: 0; flex-wrap: wrap; }

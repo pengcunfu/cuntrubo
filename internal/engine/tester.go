@@ -10,12 +10,26 @@ import (
 	"github.com/sagernet/sing-box/common/urltest"
 )
 
+// 测速并发默认值：延迟测试很轻（单次 HEAD 请求），可以开高并发；
+// 下行测速每个节点要拉 2 秒数据，并发过高会互相抢带宽导致数值失真。
+const (
+	DefaultDelayTestConcurrency = 64
+	DefaultSpeedTestConcurrency = 16
+
+	maxTestConcurrency = 512
+)
+
+// 两级流水线：延迟并发测完后，通过的节点再并发测下行速度。
+// 延迟阶段没有测通的节点不再测速，节省整体耗时。
+
 // TestProgress 是批量测速进度。
 type TestProgress struct {
 	Total     int          `json:"total"`
 	Done      int          `json:"done"`
 	OK        int          `json:"ok"`
 	Failed    int          `json:"failed"`
+	SpeedDone int          `json:"speed_done"` // 已测完下行速度的节点数
+	SpeedOK   int          `json:"speed_ok"`   // 其中拿到速度数据的节点数
 	Current   string       `json:"current"`
 	Running   bool         `json:"running"`
 	BestID    string       `json:"best_id"`
@@ -53,6 +67,70 @@ func (e *Engine) SetTestUpdateHook(fn func(TestProgress)) {
 	r.mu.Unlock()
 }
 
+// snapshotLocked 返回当前进度的安全副本（Results 切片复制，避免并发追加覆盖回调正在序列化的数据）。
+// 调用方需持有 r.mu。
+func (r *TestRunner) snapshotLocked() TestProgress {
+	prog := r.progress
+	prog.Results = append([]TestResult(nil), r.progress.Results...)
+	return prog
+}
+
+// testConcurrency 取配置的并发数，非法值回退到默认值并限制上限。
+func testConcurrency(v, def int) int {
+	if v <= 0 {
+		v = def
+	}
+	if v > maxTestConcurrency {
+		v = maxTestConcurrency
+	}
+	return v
+}
+
+// TestConcurrencyForDelay 返回延迟测速应使用的并发数（供 CLI 批量延迟复用）。
+func TestConcurrencyForDelay(s Settings) int {
+	return testConcurrency(s.DelayTestConcurrency, DefaultDelayTestConcurrency)
+}
+
+// RunPool 以指定并发数并发执行 fn(i)，供 CLI 等外部批量任务复用。
+func RunPool(ctx context.Context, n, concurrency int, fn func(i int)) {
+	runPool(ctx, n, concurrency, fn)
+}
+
+// runPool 以指定并发数并发执行 fn(i)；ctx 取消后不再启动新任务。
+func runPool(ctx context.Context, n, concurrency int, fn func(i int)) {
+	if n <= 0 {
+		return
+	}
+	if concurrency <= 0 {
+		concurrency = 1
+	}
+	if concurrency > n {
+		concurrency = n
+	}
+	var wg sync.WaitGroup
+	jobs := make(chan int)
+	for w := 0; w < concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				fn(i)
+			}
+		}()
+	}
+	for i := 0; i < n; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+}
+
 // TestAll 对全部（或指定）节点做批量测速：延迟 + 下行速度。
 // 返回本次测速的最终结果（按 id 索引）。
 func (e *Engine) TestAll(ids []string) (map[string]TestResult, error) {
@@ -85,27 +163,104 @@ func (e *Engine) TestAll(ids []string) (map[string]TestResult, error) {
 	r.cancel = cancel
 	r.mu.Unlock()
 
-	testURL := e.Store.Settings().TestURL
-	speedURL := e.Store.Settings().SpeedTestURL
+	settings := e.Store.Settings()
+	testURL := settings.TestURL
+	speedURL := settings.SpeedTestURL
 	if testURL == "" {
 		testURL = "https://www.gstatic.com/generate_204"
 	}
 	if speedURL == "" {
 		speedURL = DefaultSpeedTestURL
 	}
+	delayConc := testConcurrency(settings.DelayTestConcurrency, DefaultDelayTestConcurrency)
+	speedConc := testConcurrency(settings.SpeedTestConcurrency, DefaultSpeedTestConcurrency)
 
-	sem := make(chan struct{}, 8)
-	for _, id := range ids {
-		id := id
-		r.wg.Add(1)
-		go func() {
-			defer r.wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			e.testOne(ctx, obm, id, testURL, speedURL, r)
-		}()
+	// 阶段一：高并发延迟测试。通过的节点记下 outbound 引用，进入阶段二。
+	passed := make([]string, 0, len(ids))
+	var passedMu sync.Mutex
+	runPool(ctx, len(ids), delayConc, func(i int) {
+		id := ids[i]
+		res := e.testDelayOne(ctx, obm, id, testURL)
+		e.Results.Set(res)
+
+		r.mu.Lock()
+		if res.OK {
+			r.progress.OK++
+			r.progress.Results = append(r.progress.Results, res)
+			r.progress.Current = id
+			if r.best.ID == "" || resBetter(res, r.best) {
+				r.best = res
+				r.progress.BestID = res.ID
+				r.progress.BestDelay = res.DelayMs
+			}
+		} else {
+			r.progress.Failed++
+			r.progress.Current = id
+			r.progress.Results = append(r.progress.Results, res)
+		}
+		r.progress.Done++
+		hook, prog := r.onUpdate, r.snapshotLocked()
+		r.mu.Unlock()
+		if hook != nil {
+			hook(prog)
+		}
+		if res.OK {
+			passedMu.Lock()
+			passed = append(passed, id)
+			passedMu.Unlock()
+		}
+	})
+
+	// 阶段二：对延迟通过的节点并发测下行速度。
+	// 速度结果直接合并进已写入的 TestResult，并刷新最佳节点与进度。
+	speedResults := make(map[string]int64, len(passed))
+	runPool(ctx, len(passed), speedConc, func(i int) {
+		id := passed[i]
+		ob, ok := obm.Outbound(nodeTag(id))
+		if !ok {
+			return
+		}
+		sctx, scancel := context.WithTimeout(ctx, 12*time.Second)
+		bps, serr := speedTestVia(sctx, ob, speedURL, speedTestDuration, speedTestMaxBytes)
+		scancel()
+
+		if serr == nil {
+			res, _ := e.Results.Get(id)
+			res.SpeedBps = bps
+			e.Results.Set(res)
+			speedResults[id] = bps
+			r.mu.Lock()
+			r.progress.SpeedOK++
+			// 更新最佳节点：速度优先，其次延迟
+			if r.best.ID == "" || resBetter(res, r.best) {
+				r.best = res
+				r.progress.BestID = res.ID
+				r.progress.BestDelay = res.DelayMs
+				r.progress.BestSpeed = res.SpeedBps
+			}
+			r.mu.Unlock()
+		}
+
+		r.mu.Lock()
+		r.progress.SpeedDone++
+		r.progress.Current = id
+		hook, prog := r.onUpdate, r.snapshotLocked()
+		r.mu.Unlock()
+		if hook != nil {
+			hook(prog)
+		}
+	})
+
+	// 把阶段二的速度合并进最终结果列表
+	if len(speedResults) > 0 {
+		r.mu.Lock()
+		for i := range r.progress.Results {
+			if bps, ok := speedResults[r.progress.Results[i].ID]; ok {
+				r.progress.Results[i].SpeedBps = bps
+			}
+		}
+		r.mu.Unlock()
 	}
-	r.wg.Wait()
 
 	r.mu.Lock()
 	r.running = false
@@ -127,58 +282,56 @@ func (e *Engine) TestAll(ids []string) (map[string]TestResult, error) {
 	return out, nil
 }
 
-func (e *Engine) testOne(ctx context.Context, obm adapter.OutboundManager, id, testURL, speedURL string, r *TestRunner) {
+// testDelayOne 只做延迟测试（不碰 Results 存储）。
+func (e *Engine) testDelayOne(ctx context.Context, obm adapter.OutboundManager, id, testURL string) TestResult {
 	res := TestResult{ID: id, TestedAt: time.Now().Unix()}
 	if ctx.Err() != nil {
-		return
+		res.Err = "已取消"
+		return res
 	}
-	if ob, ok := obm.Outbound(nodeTag(id)); !ok {
+	ob, ok := obm.Outbound(nodeTag(id))
+	if !ok {
 		res.Err = "节点未加载"
+		return res
+	}
+	tctx, tcancel := context.WithTimeout(ctx, 5*time.Second)
+	d, err := urltest.URLTest(tctx, testURL, ob)
+	tcancel()
+	if err != nil {
+		res.Err = shortErr(err)
+	} else if d == 0 {
+		res.Err = "测试超时"
 	} else {
-		// 1) 延迟测试
-		tctx, tcancel := context.WithTimeout(ctx, 5*time.Second)
-		d, err := urltest.URLTest(tctx, testURL, ob)
-		tcancel()
-		if err != nil {
-			res.Err = shortErr(err)
-		} else if d == 0 {
-			res.Err = "测试超时"
-		} else {
-			res.DelayMs = int(d)
-			res.OK = true
-			// 2) 下行速度测试（只对延迟通过的节点做，节省整体时间）
-			sctx, scancel := context.WithTimeout(ctx, 12*time.Second)
-			bps, serr := speedTestVia(sctx, ob, speedURL, speedTestDuration, speedTestMaxBytes)
-			scancel()
-			if serr == nil {
-				res.SpeedBps = bps
-			}
+		res.DelayMs = int(d)
+		res.OK = true
+	}
+	return res
+}
+
+// DelayTestResult 对单个节点做延迟测试并返回结果（不返回 error，错误写在 Err 字段）。
+// keepSpeed 为 true 时保留该节点上一次的速度数据。
+func (e *Engine) DelayTestResult(id string, keepSpeed bool) TestResult {
+	e.mu.Lock()
+	obm := e.outbounds
+	running := e.instance != nil
+	testURL := e.Store.Settings().TestURL
+	e.mu.Unlock()
+	if !running || obm == nil {
+		return TestResult{ID: id, TestedAt: time.Now().Unix(), Err: "引擎未运行"}
+	}
+	if testURL == "" {
+		testURL = "https://www.gstatic.com/generate_204"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	res := e.testDelayOne(ctx, obm, id, testURL)
+	if keepSpeed {
+		if old, ok := e.Results.Get(id); ok && old.SpeedBps > 0 {
+			res.SpeedBps = old.SpeedBps
 		}
 	}
 	e.Results.Set(res)
-
-	r.mu.Lock()
-	if res.OK {
-		r.progress.OK++
-		// 最佳节点判定：速度优先，速度相同比延迟；没有速度数据时退化为延迟更低
-		if r.best.ID == "" || resBetter(res, r.best) {
-			r.best = res
-			r.progress.BestID = res.ID
-			r.progress.BestDelay = res.DelayMs
-			r.progress.BestSpeed = res.SpeedBps
-		}
-	} else {
-		r.progress.Failed++
-	}
-	r.progress.Done++
-	r.progress.Current = id
-	r.progress.Results = append(r.progress.Results, res)
-	hook := r.onUpdate
-	prog := r.progress
-	r.mu.Unlock()
-	if hook != nil {
-		hook(prog)
-	}
+	return res
 }
 
 // resBetter 判断 a 是否优于 b。
@@ -221,47 +374,29 @@ func (e *Engine) TestDelays(ids []string) (map[string]TestResult, error) {
 	if testURL == "" {
 		testURL = "https://www.gstatic.com/generate_204"
 	}
+	conc := testConcurrency(e.Store.Settings().DelayTestConcurrency, DefaultDelayTestConcurrency)
 
-	out := make(map[string]TestResult, len(ids))
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
+	// 后台实时刷新与自动切换巡检可能同时发起延迟批次：串行执行，避免同节点并发测后被旧结果覆盖。
+	e.delayMu.Lock()
+	defer e.delayMu.Unlock()
+
+	results := make([]TestResult, len(ids))
 	ctx := context.Background()
-	for _, id := range ids {
-		id := id
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			res := TestResult{ID: id, TestedAt: time.Now().Unix()}
-			if ob, ok := obm.Outbound(nodeTag(id)); !ok {
-				res.Err = "节点未加载"
-			} else {
-				tctx, tcancel := context.WithTimeout(ctx, 5*time.Second)
-				d, err := urltest.URLTest(tctx, testURL, ob)
-				tcancel()
-				if err != nil {
-					res.Err = shortErr(err)
-				} else if d == 0 {
-					res.Err = "测试超时"
-				} else {
-					res.DelayMs = int(d)
-					res.OK = true
-				}
-			}
-			// 保留历史速度
-			if old, ok := e.Results.Get(id); ok && old.SpeedBps > 0 {
-				res.SpeedBps = old.SpeedBps
-			}
-			e.Results.Set(res)
-			mu.Lock()
-			out[id] = res
-			mu.Unlock()
-		}()
-	}
-	wg.Wait()
+	runPool(ctx, len(ids), conc, func(i int) {
+		res := e.testDelayOne(ctx, obm, ids[i], testURL)
+		// 保留历史速度
+		if old, ok := e.Results.Get(ids[i]); ok && old.SpeedBps > 0 {
+			res.SpeedBps = old.SpeedBps
+		}
+		e.Results.Set(res)
+		results[i] = res
+	})
 	_ = e.Results.Save()
+
+	out := make(map[string]TestResult, len(results))
+	for _, res := range results {
+		out[res.ID] = res
+	}
 	return out, nil
 }
 

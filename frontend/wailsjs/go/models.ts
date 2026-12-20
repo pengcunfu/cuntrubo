@@ -187,8 +187,13 @@ export namespace engine {
 	    clash_api_secret: string;
 	    test_url: string;
 	    speed_test_url: string;
+	    delay_test_concurrency: number;
+	    speed_test_concurrency: number;
+	    auto_delay_interval: number;
 	    log_level: string;
 	    auto_start: boolean;
+	    auto_launch: boolean;
+	    silent_start: boolean;
 	    hide_invalid: boolean;
 	    sort_by: string;
 	    auto_switch_best: boolean;
@@ -212,8 +217,13 @@ export namespace engine {
 	        this.clash_api_secret = source["clash_api_secret"];
 	        this.test_url = source["test_url"];
 	        this.speed_test_url = source["speed_test_url"];
+	        this.delay_test_concurrency = source["delay_test_concurrency"];
+	        this.speed_test_concurrency = source["speed_test_concurrency"];
+	        this.auto_delay_interval = source["auto_delay_interval"];
 	        this.log_level = source["log_level"];
 	        this.auto_start = source["auto_start"];
+	        this.auto_launch = source["auto_launch"];
+	        this.silent_start = source["silent_start"];
 	        this.hide_invalid = source["hide_invalid"];
 	        this.sort_by = source["sort_by"];
 	        this.auto_switch_best = source["auto_switch_best"];
@@ -311,6 +321,8 @@ export namespace engine {
 	    done: number;
 	    ok: number;
 	    failed: number;
+	    speed_done: number;
+	    speed_ok: number;
 	    current: string;
 	    running: boolean;
 	    best_id: string;
@@ -329,6 +341,8 @@ export namespace engine {
 	        this.done = source["done"];
 	        this.ok = source["ok"];
 	        this.failed = source["failed"];
+	        this.speed_done = source["speed_done"];
+	        this.speed_ok = source["speed_ok"];
 	        this.current = source["current"];
 	        this.running = source["running"];
 	        this.best_id = source["best_id"];
@@ -454,6 +468,7 @@ export namespace main {
 	    profiles: engine.ViewProfile[];
 	    settings: engine.Settings;
 	    version: string;
+	    core_version: string;
 	    data_dir: string;
 	    sys_proxy: boolean;
 	    git_proxy: boolean;
@@ -471,6 +486,7 @@ export namespace main {
 	        this.profiles = this.convertValues(source["profiles"], engine.ViewProfile);
 	        this.settings = this.convertValues(source["settings"], engine.Settings);
 	        this.version = source["version"];
+	        this.core_version = source["core_version"];
 	        this.data_dir = source["data_dir"];
 	        this.sys_proxy = source["sys_proxy"];
 	        this.git_proxy = source["git_proxy"];

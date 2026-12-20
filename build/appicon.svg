@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0.12" y1="0" x2="0.88" y2="1">
+      <stop offset="0" stop-color="#5a96ff"/>
+      <stop offset="0.42" stop-color="#2f6fe6"/>
+      <stop offset="1" stop-color="#173a94"/>
+    </linearGradient>
+    <radialGradient id="hi" cx="0.3" cy="0.12" r="0.75">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.32"/>
+      <stop offset="0.55" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fg" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e3ecff"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="82" y="82" width="860" height="860" rx="196"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect x="82" y="82" width="860" height="860" fill="url(#bg)"/>
+    <rect x="82" y="82" width="860" height="860" fill="url(#hi)"/>
+  </g>
+  <path d="M 573.9 678.2 A 196 196 0 1 1 573.9 345.8" fill="none" stroke="url(#fg)" stroke-width="118" stroke-linecap="round"/>
+  <path d="M 660 402 L 774 512 L 660 622 Z" fill="#ffffff" stroke="#ffffff" stroke-width="34" stroke-linejoin="round"/>
+</svg>

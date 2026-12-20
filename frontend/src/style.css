@@ -131,6 +131,10 @@ button.danger:hover { background: var(--danger-hover-bg); border-color: var(--da
 button.ghost { background: transparent; }
 button.ghost:hover { background: var(--hover-bg); }
 button.small { padding: 3px 9px; font-size: 12px; border-radius: 5px; }
+button.icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 26px; padding: 0; font-size: 15px; line-height: 1;
+}
 
 input, select, textarea {
   font: inherit;
