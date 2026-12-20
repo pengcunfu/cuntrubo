@@ -20,7 +20,7 @@ import (
 )
 
 // Version 应用版本号。
-const Version = "1.0.0"
+const Version = "0.1.0"
 
 const maxLogLines = 1000
 
