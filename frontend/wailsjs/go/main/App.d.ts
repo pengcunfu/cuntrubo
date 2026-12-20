@@ -9,7 +9,13 @@ export function CancelTest():Promise<void>;
 
 export function ClearLogs():Promise<void>;
 
+export function CloseAllConnections():Promise<number>;
+
+export function CloseConnection(arg1:string):Promise<void>;
+
 export function GetConfig():Promise<string>;
+
+export function GetConnections():Promise<engine.ConnectionSnapshot>;
 
 export function GetLogs():Promise<Array<engine.LogEntry>>;
 
@@ -33,6 +39,8 @@ export function SelectProfile(arg1:string):Promise<void>;
 
 export function SetAutoSwitchBest(arg1:boolean):Promise<void>;
 
+export function SetGitProxy(arg1:boolean):Promise<void>;
+
 export function SetHideInvalid(arg1:boolean):Promise<void>;
 
 export function SetMode(arg1:string):Promise<void>;
@@ -40,6 +48,8 @@ export function SetMode(arg1:string):Promise<void>;
 export function SetSortBy(arg1:string):Promise<void>;
 
 export function SetSystemProxy(arg1:boolean):Promise<void>;
+
+export function SetTheme(arg1:string):Promise<void>;
 
 export function StartProxy():Promise<void>;
 

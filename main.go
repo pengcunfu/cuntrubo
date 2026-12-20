@@ -28,7 +28,7 @@ func main() {
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
-		BackgroundColour: &options.RGBA{R: 20, G: 22, B: 28, A: 1},
+		BackgroundColour: &options.RGBA{R: 244, G: 246, B: 250, A: 1},
 		OnStartup:        app.startup,
 		OnBeforeClose: func(ctx context.Context) (prevent bool) {
 			// 关闭窗口前清理系统代理，避免系统残留指向已退出程序

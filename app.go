@@ -11,6 +11,7 @@ import (
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"cuntrubo/internal/engine"
+	"cuntrubo/internal/gitproxy"
 )
 
 // App 是暴露给前端的应用对象。
@@ -30,6 +31,8 @@ type State struct {
 	Version   string                 `json:"version"`
 	DataDir   string                 `json:"data_dir"`
 	SysProxy  bool                   `json:"sys_proxy"`
+	GitProxy  bool                   `json:"git_proxy"`     // Git 全局代理当前是否已生效
+	GitProxyURL string               `json:"git_proxy_url"` // 当前 Git 全局代理地址（未开启为空）
 	Total     int                    `json:"total"` // 全部节点数（未过滤）
 	Test      engine.TestProgress    `json:"test"`  // 当前测速进度
 }
@@ -80,8 +83,13 @@ func (a *App) startup(ctx context.Context) {
 	// 自动启动代理：上次退出时处于运行状态则直接启动
 	s := a.store.Settings()
 	if s.AutoStart {
-		if err := a.engine.Start(); err == nil && s.SystemProxy {
-			_ = a.enableSystemProxy()
+		if err := a.engine.Start(); err == nil {
+			if s.SystemProxy {
+				_ = a.enableSystemProxy()
+			}
+			if s.GitProxy {
+				_ = a.enableGitProxy()
+			}
 		}
 	}
 }
@@ -89,6 +97,7 @@ func (a *App) startup(ctx context.Context) {
 // GetState 返回完整状态。
 func (a *App) GetState() State {
 	s := a.store.Settings()
+	gitURL, _ := gitproxy.Get()
 	return State{
 		Status:   a.engine.Status(),
 		Profiles: a.store.BuildView(a.engine.Results, s.HideInvalid, s.SortBy),
@@ -96,6 +105,8 @@ func (a *App) GetState() State {
 		Version:  engine.Version,
 		DataDir:  a.store.Dir(),
 		SysProxy: a.sysProxyOn,
+		GitProxy: gitURL != "",
+		GitProxyURL: gitURL,
 		Total:    len(a.store.Profiles()),
 		Test:     a.engine.TestProgress(),
 	}
@@ -111,6 +122,11 @@ func (a *App) StartProxy() error {
 			return fmt.Errorf("代理已启动，但设置系统代理失败: %w", err)
 		}
 	}
+	if a.store.Settings().GitProxy {
+		if err := a.enableGitProxy(); err != nil {
+			return fmt.Errorf("代理已启动，但设置 Git 代理失败: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -119,7 +135,35 @@ func (a *App) StopProxy() error {
 	if a.sysProxyOn {
 		_ = a.disableSystemProxy()
 	}
+	if a.store.Settings().GitProxy {
+		_ = a.disableGitProxy()
+	}
 	return a.engine.Stop()
+}
+
+// SetGitProxy 开关 Git 全局代理（git config --global http.proxy / https.proxy）。
+// 开启时若代理正在运行则立即生效，否则在下次启动代理时生效。
+func (a *App) SetGitProxy(enabled bool) error {
+	a.store.UpdateSettings(func(s *engine.Settings) { s.GitProxy = enabled })
+	if !enabled {
+		return a.disableGitProxy()
+	}
+	if a.engine.Running() {
+		return a.enableGitProxy()
+	}
+	return nil
+}
+
+func (a *App) enableGitProxy() error {
+	proxyURL, err := gitproxy.URLFromListen(a.store.Settings().ListenAddr)
+	if err != nil {
+		return err
+	}
+	return gitproxy.Set(proxyURL)
+}
+
+func (a *App) disableGitProxy() error {
+	return gitproxy.Clear()
 }
 
 // SetSystemProxy 开关系统代理（运行中或独立开关均可）。
@@ -322,6 +366,9 @@ func (a *App) UpdateSettings(s engine.Settings) error {
 		if a.sysProxyOn {
 			_ = a.enableSystemProxy()
 		}
+		if s.GitProxy {
+			_ = a.enableGitProxy()
+		}
 	}
 	return nil
 }
@@ -375,6 +422,29 @@ func (a *App) SetAutoSwitchBest(v bool) {
 	a.store.UpdateSettings(func(s *engine.Settings) { s.AutoSwitchBest = v })
 }
 
+// SetTheme 设置界面主题：light / dark。
+func (a *App) SetTheme(v string) {
+	if v != "dark" {
+		v = "light"
+	}
+	a.store.UpdateSettings(func(s *engine.Settings) { s.Theme = v })
+}
+
+// GetConnections 返回当前活动连接与最近关闭的连接详情。
+func (a *App) GetConnections() engine.ConnectionSnapshot {
+	return a.engine.Connections()
+}
+
+// CloseConnection 断开指定的活动连接。
+func (a *App) CloseConnection(id string) error {
+	return a.engine.CloseConnection(id)
+}
+
+// CloseAllConnections 断开全部活动连接，返回断开数量。
+func (a *App) CloseAllConnections() int {
+	return a.engine.CloseAllConnections()
+}
+
 // GetLogs 返回最近的日志。
 func (a *App) GetLogs() []engine.LogEntry {
 	return a.engine.Logs()
@@ -395,10 +465,13 @@ func (a *App) OpenDataDir() {
 	_ = openInFileManager(a.store.Dir())
 }
 
-// Quit 退出应用（停止代理并清除系统代理）。
+// Quit 退出应用（停止代理并清除系统代理 / Git 代理）。
 func (a *App) Quit() {
 	if a.sysProxyOn {
 		_ = a.disableSystemProxy()
+	}
+	if a.store.Settings().GitProxy {
+		_ = a.disableGitProxy()
 	}
 	_ = a.engine.Stop()
 	if a.ctx != nil {

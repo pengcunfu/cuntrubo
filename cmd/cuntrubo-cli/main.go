@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"cuntrubo/internal/engine"
+	"cuntrubo/internal/gitproxy"
 )
 
 const cliVersion = engine.Version
@@ -43,6 +44,7 @@ func usage() {
   cuntrubo-cli mode [rule|global|direct] 查看/切换路由模式
   cuntrubo-cli listen [addr]           查看/设置混合代理监听地址
   cuntrubo-cli direct [add|remove|reset] 查看/维护直连域名
+  cuntrubo-cli gitproxy [on|off]       查看/开关 Git 全局代理（git config --global http.proxy）
   cuntrubo-cli config                  打印生成的 sing-box 配置（脱敏）
   cuntrubo-cli test                    本地自测：配置校验 + 端口监听检查
   cuntrubo-cli version                 版本
@@ -101,6 +103,8 @@ func main() {
 		cmdListen(store, rest)
 	case "direct":
 		cmdDirect(store, rest)
+	case "gitproxy", "git-proxy":
+		cmdGitProxy(store, rest)
 	case "config":
 		cmdConfig(store)
 	case "test", "check":
@@ -129,6 +133,7 @@ func extractGlobalArgs(args []string) ([]string, string, error) {
 		"use": true, "remove": true, "rm": true, "del": true, "delay": true,
 		"speedtest": true, "speed": true, "autoswitch": true,
 		"test-node": true, "mode": true, "listen": true, "direct": true,
+		"gitproxy": true, "git-proxy": true,
 		"config": true, "test": true, "check": true, "version": true,
 		"-v": true, "--version": true, "help": true, "-h": true, "--help": true,
 	}
@@ -241,6 +246,16 @@ func cmdRun(store *engine.Store, args []string) {
 	if err := eng.Start(); err != nil {
 		fatal(err)
 	}
+	// 启动时若开启了 Git 代理，按当前监听地址写入 git config --global。
+	if store.Settings().GitProxy {
+		if proxyURL, uerr := gitproxy.URLFromListen(store.Settings().ListenAddr); uerr == nil {
+			if gerr := gitproxy.Set(proxyURL); gerr == nil {
+				fmt.Printf("Git 代理已设置: git config --global http.proxy = %s\n", proxyURL)
+			} else {
+				fmt.Fprintf(os.Stderr, "警告: 设置 Git 代理失败: %v\n", gerr)
+			}
+		}
+	}
 	fmt.Printf("cuntrubo 已启动，混合代理监听 %s（HTTP/SOCKS5）\n", store.Settings().ListenAddr)
 	if st := store.Settings(); st.Selected != "" {
 		if p, ok := store.GetProfile(st.Selected); ok {
@@ -268,6 +283,11 @@ func cmdRun(store *engine.Store, args []string) {
 	}
 	if err := eng.Stop(); err != nil {
 		fmt.Fprintf(os.Stderr, "停止时出错: %v\n", err)
+	}
+	if store.Settings().GitProxy {
+		if gerr := gitproxy.Clear(); gerr == nil {
+			fmt.Println("Git 代理已清除")
+		}
 	}
 	releaseLock(store)
 }
@@ -312,6 +332,14 @@ func waitStopped(store *engine.Store, timeout time.Duration) bool {
 func cmdStatus(store *engine.Store) {
 	s := store.Settings()
 	fmt.Printf("数据目录: %s\n", store.Dir())
+	gitState := "关闭"
+	if s.GitProxy {
+		gitState = "开启"
+	}
+	if isRunning(store) {
+		gitState += "（已写入 git config --global）"
+	}
+	fmt.Printf("Git 代理: %s\n", gitState)
 	if !isRunning(store) {
 		fmt.Println("状态: 未运行")
 		fmt.Printf("监听: %s  模式: %s\n", s.ListenAddr, s.Mode)
@@ -868,6 +896,44 @@ func cmdDirect(store *engine.Store, args []string) {
 	} else {
 		fmt.Println("直连域名已更新")
 	}
+}
+
+func cmdGitProxy(store *engine.Store, args []string) {
+	if len(args) == 0 {
+		s := store.Settings()
+		state := "关闭"
+		if s.GitProxy {
+			state = "开启"
+		}
+		fmt.Printf("Git 代理: %s（启动代理时自动写入 git config --global）\n", state)
+		if cur, err := gitproxy.Get(); err == nil && cur != "" {
+			fmt.Printf("当前 Git 全局代理: %s\n", cur)
+		} else {
+			fmt.Println("当前 Git 全局代理: 未设置")
+		}
+		return
+	}
+	on := args[0] == "on" || args[0] == "true" || args[0] == "1" || args[0] == "enable"
+	store.UpdateSettings(func(s *engine.Settings) { s.GitProxy = on })
+	proxyURL, err := gitproxy.URLFromListen(store.Settings().ListenAddr)
+	if err != nil {
+		fatal(err)
+	}
+	if !on {
+		if err := gitproxy.Clear(); err != nil {
+			fatal(err)
+		}
+		fmt.Println("Git 代理已关闭")
+		return
+	}
+	if !isRunning(store) {
+		fmt.Printf("已开启 Git 代理（代理未运行，启动后将写入 %s）\n", proxyURL)
+		return
+	}
+	if err := gitproxy.Set(proxyURL); err != nil {
+		fatal(err)
+	}
+	fmt.Printf("Git 代理已开启: git config --global http.proxy = %s\n", proxyURL)
 }
 
 func cmdConfig(store *engine.Store) {

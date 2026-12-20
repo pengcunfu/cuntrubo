@@ -45,6 +45,7 @@ type Settings struct {
 	Mode         string `json:"mode"`          // rule / global
 	Selected     string `json:"selected"`      // 当前选中的节点 ID
 	SystemProxy  bool   `json:"system_proxy"`  // 桌面端：启动时自动设置系统代理
+	GitProxy     bool   `json:"git_proxy"`     // 启动时自动设置 Git 全局代理（git config --global http.proxy）
 	ClashAPI     bool   `json:"clash_api"`     // 是否开启 Clash API
 	ClashAPIAddr string `json:"clash_api_addr"` // Clash API 监听地址
 	ClashAPISecret string `json:"clash_api_secret"`
@@ -56,6 +57,7 @@ type Settings struct {
 	SortBy       string `json:"sort_by"`       // 排序：default / delay / speed
 	AutoSwitchBest bool `json:"auto_switch_best"` // 定时测速并自动切换到最佳节点
 	AutoSwitchInterval int `json:"auto_switch_interval"` // 自动切换巡检间隔（分钟）
+	Theme        string `json:"theme"`         // 界面主题：light / dark
 	DirectDomains []string `json:"direct_domains"` // 直连域名后缀（内置 + 自定义）
 }
 
@@ -71,6 +73,7 @@ func DefaultSettings() Settings {
 		LogLevel:     "info",
 		SortBy:       "default",
 		AutoSwitchInterval: 10,
+		Theme:        "light",
 		DirectDomains: BuiltinDirectDomains(),
 	}
 }
@@ -136,6 +139,9 @@ func (s *Store) load() error {
 	}
 	if s.settings.AutoSwitchInterval <= 0 {
 		s.settings.AutoSwitchInterval = 10
+	}
+	if s.settings.Theme != "dark" {
+		s.settings.Theme = "light"
 	}
 	return nil
 }

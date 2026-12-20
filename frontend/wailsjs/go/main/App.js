@@ -14,8 +14,20 @@ export function ClearLogs() {
   return window['go']['main']['App']['ClearLogs']();
 }
 
+export function CloseAllConnections() {
+  return window['go']['main']['App']['CloseAllConnections']();
+}
+
+export function CloseConnection(arg1) {
+  return window['go']['main']['App']['CloseConnection'](arg1);
+}
+
 export function GetConfig() {
   return window['go']['main']['App']['GetConfig']();
+}
+
+export function GetConnections() {
+  return window['go']['main']['App']['GetConnections']();
 }
 
 export function GetLogs() {
@@ -62,6 +74,10 @@ export function SetAutoSwitchBest(arg1) {
   return window['go']['main']['App']['SetAutoSwitchBest'](arg1);
 }
 
+export function SetGitProxy(arg1) {
+  return window['go']['main']['App']['SetGitProxy'](arg1);
+}
+
 export function SetHideInvalid(arg1) {
   return window['go']['main']['App']['SetHideInvalid'](arg1);
 }
@@ -76,6 +92,10 @@ export function SetSortBy(arg1) {
 
 export function SetSystemProxy(arg1) {
   return window['go']['main']['App']['SetSystemProxy'](arg1);
+}
+
+export function SetTheme(arg1) {
+  return window['go']['main']['App']['SetTheme'](arg1);
 }
 
 export function StartProxy() {

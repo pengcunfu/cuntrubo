@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import * as api from '../wailsjs/go/main/App.js'
-import { EventsOn } from '../wailsjs/runtime/runtime.js'
+import { EventsOn, WindowSetLightTheme, WindowSetDarkTheme, WindowSetBackgroundColour } from '../wailsjs/runtime/runtime.js'
 
 // ---------- 状态 ----------
 const state = ref(null)
@@ -26,12 +26,46 @@ function notify(msg, type = 'info') {
   toastTimer = setTimeout(() => { toast.value = null }, 3200)
 }
 
+// ---------- 主题 ----------
+const theme = ref('light')
+let appliedNativeTheme = ''
+function normalizeTheme(v) {
+  return v === 'dark' ? 'dark' : 'light'
+}
+function applyTheme(v) {
+  const t = normalizeTheme(v)
+  theme.value = t
+  document.documentElement.setAttribute('data-theme', t)
+  if (appliedNativeTheme === t) return
+  appliedNativeTheme = t
+  try {
+    if (t === 'dark') {
+      WindowSetDarkTheme()
+      WindowSetBackgroundColour(20, 22, 28, 255)
+    } else {
+      WindowSetLightTheme()
+      WindowSetBackgroundColour(244, 246, 250, 255)
+    }
+  } catch (_) {}
+}
+async function toggleTheme() {
+  const next = theme.value === 'dark' ? 'light' : 'dark'
+  applyTheme(next)
+  try {
+    await api.SetTheme(next)
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+  await refresh()
+}
+
 async function refresh() {
   try {
     state.value = await api.GetState()
     sortBy.value = state.value.settings?.sort_by || 'default'
     hideInvalid.value = !!state.value.settings?.hide_invalid
     if (state.value.test?.running) testProgress.value = state.value.test
+    applyTheme(state.value.settings?.theme)
   } catch (e) {
     notify('读取状态失败: ' + e, 'error')
   }
@@ -80,6 +114,7 @@ onUnmounted(() => {
   if (logOff) logOff()
   if (stateOff) stateOff()
   if (testOff) testOff()
+  if (connTimer) { clearInterval(connTimer); connTimer = null }
 })
 
 // ---------- 代理开关 ----------
@@ -105,6 +140,16 @@ async function toggleSysProxy() {
   try {
     await api.SetSystemProxy(!settings.value.system_proxy)
     notify(settings.value.system_proxy ? '系统代理已开启' : '系统代理已关闭')
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+  await refresh()
+}
+
+async function toggleGitProxy() {
+  try {
+    await api.SetGitProxy(!settings.value.git_proxy)
+    notify(settings.value.git_proxy ? 'Git 代理已开启' : 'Git 代理已关闭')
   } catch (e) {
     notify(String(e), 'error')
   }
@@ -409,6 +454,97 @@ async function openConfig() {
   showConfig.value = true
 }
 
+// ---------- 连接详情 ----------
+const showConnections = ref(false)
+const connTab = ref('active') // active / closed
+const connSnapshot = ref({ active: [], closed: [] })
+const connLoading = ref(false)
+const connExpanded = ref({}) // id -> true
+let connTimer = null
+
+const connList = computed(() => connSnapshot.value?.[connTab.value] || [])
+const connCount = computed(() => connSnapshot.value?.active?.length || 0)
+
+async function refreshConnections() {
+  try {
+    connSnapshot.value = await api.GetConnections()
+  } catch (e) {
+    // 代理暂停时静默
+  }
+}
+async function openConnections() {
+  connTab.value = 'active'
+  connExpanded.value = {}
+  connLoading.value = true
+  await refreshConnections()
+  connLoading.value = false
+  showConnections.value = true
+  if (!connTimer) {
+    connTimer = setInterval(() => {
+      if (showConnections.value) refreshConnections()
+    }, 1000)
+  }
+}
+function closeConnections() {
+  showConnections.value = false
+  if (connTimer) {
+    clearInterval(connTimer)
+    connTimer = null
+  }
+}
+function toggleConnExpand(id) {
+  const next = { ...connExpanded.value }
+  if (next[id]) delete next[id]
+  else next[id] = true
+  connExpanded.value = next
+}
+async function disconnectOne(c) {
+  try {
+    await api.CloseConnection(c.id)
+    notify('连接已断开')
+    await refreshConnections()
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+}
+async function disconnectAll() {
+  if (!connCount.value) return
+  if (!confirm(`确定断开全部 ${connCount.value} 条活动连接？`)) return
+  try {
+    const n = await api.CloseAllConnections()
+    notify(`已断开 ${n} 条连接`)
+    await refreshConnections()
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+}
+
+function fmtDuration(ms) {
+  ms = Math.max(0, Number(ms) || 0)
+  if (ms < 1000) return ms + ' ms'
+  const s = Math.floor(ms / 1000)
+  if (s < 60) return s + ' s'
+  const m = Math.floor(s / 60)
+  if (m < 60) return m + ' 分 ' + (s % 60) + ' 秒'
+  const h = Math.floor(m / 60)
+  return h + ' 时 ' + (m % 60) + ' 分'
+}
+function fmtClock(ms) {
+  if (!ms) return ''
+  const d = new Date(ms)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+function fmtDateTime(ms) {
+  if (!ms) return ''
+  const d = new Date(ms)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+function netClass(net) {
+  return net === 'udp' ? 'udp' : 'tcp'
+}
+
 // ---------- 工具 ----------
 function fmtBytes(n) {
   n = Number(n) || 0
@@ -423,10 +559,7 @@ function kindLabel(t) {
   return ({ vless: 'VLESS', vmess: 'VMess', trojan: 'Trojan', shadowsocks: 'SS', hysteria2: 'HY2', tuic: 'TUIC', anytls: 'AnyTLS' })[t] || t
 }
 function kindColor(t) {
-  return ({
-    vless: '#4f8cff', vmess: '#9b6cff', trojan: '#35c37d', shadowsocks: '#f0b54a',
-    hysteria2: '#ff7ab6', tuic: '#3ec7c7', anytls: '#ff9b52',
-  })[t] || '#8b93a7'
+  return `var(--kind-${t}, var(--kind-default))`
 }
 </script>
 
@@ -438,10 +571,7 @@ function kindColor(t) {
     <header class="topbar">
       <div class="brand">
         <span class="logo">村</span>
-        <div>
-          <div class="brand-name">cuntrubo</div>
-          <div class="brand-sub">v{{ state.version }} · sing-box 引擎</div>
-        </div>
+        <div class="brand-name">cuntrubo</div>
       </div>
 
       <div class="status-chips">
@@ -450,10 +580,15 @@ function kindColor(t) {
         </div>
         <div v-if="running" class="chip rate">↑ {{ fmtRate(status.traffic?.up_rate) }}</div>
         <div v-if="running" class="chip rate">↓ {{ fmtRate(status.traffic?.down_rate) }}</div>
-        <div v-if="running" class="chip">连接 {{ status.traffic?.connections || 0 }}</div>
+        <button v-if="running" class="chip chip-btn" @click="openConnections" title="查看连接详情">
+          连接 {{ status.traffic?.connections || 0 }} <span class="chev">›</span>
+        </button>
       </div>
 
       <div class="top-actions">
+        <button class="ghost small" :title="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'" @click="toggleTheme">
+          {{ theme === 'dark' ? '☀ 浅色' : '☾ 深色' }}
+        </button>
         <button class="ghost small" @click="openConfig">查看配置</button>
         <button v-if="running" class="danger" :disabled="busy" @click="toggleProxy">停止代理</button>
         <button v-else class="primary" :disabled="busy" @click="toggleProxy">启动代理</button>
@@ -485,6 +620,18 @@ function kindColor(t) {
             <input type="checkbox" class="switch" :checked="settings.system_proxy" @change="toggleSysProxy">
           </label>
           <div class="hint">监听于 {{ settings.listen_addr }}</div>
+        </div>
+
+        <div class="side-card">
+          <div class="side-title">Git 代理</div>
+          <label class="switch-row">
+            <span>{{ settings.git_proxy ? '已开启' : '已关闭' }}</span>
+            <input type="checkbox" class="switch" :checked="settings.git_proxy" @change="toggleGitProxy">
+          </label>
+          <div class="hint">
+            <template v-if="state.git_proxy">git config --global → {{ state.git_proxy_url }}</template>
+            <template v-else>git config --global http.proxy / https.proxy</template>
+          </div>
         </div>
       </aside>
 
@@ -656,6 +803,7 @@ anytls://密码@host:443?…"></textarea>
             </div>
             <div class="options-row">
               <label class="check"><input type="checkbox" v-model="settingsForm.system_proxy"> 启动代理时自动设置系统代理</label>
+              <label class="check"><input type="checkbox" v-model="settingsForm.git_proxy"> 启动代理时自动设置 Git 代理（git config --global http.proxy / https.proxy）</label>
               <label class="check"><input type="checkbox" v-model="settingsForm.auto_start"> 启动应用时自动运行代理</label>
               <label class="check"><input type="checkbox" v-model="settingsForm.auto_switch_best"> 自动切换最佳节点（定时巡检，选速度/延迟最优的节点）</label>
               <label class="check"><input type="checkbox" v-model="settingsForm.hide_invalid"> 隐藏测速失效的节点</label>
@@ -889,6 +1037,88 @@ anytls://密码@host:443?…"></textarea>
       </div>
     </div>
 
+    <!-- 连接详情弹窗 -->
+    <div v-if="showConnections" class="modal-mask" @click.self="closeConnections">
+      <div class="modal xl">
+        <div class="modal-head">
+          <div class="conn-head">
+            <span>连接详情</span>
+            <span class="conn-head-count" v-if="connCount">活动 {{ connCount }} 条</span>
+          </div>
+          <div class="row gap">
+            <button v-if="connTab === 'active' && connCount" class="small ghost danger" @click="disconnectAll">断开全部</button>
+            <button class="small ghost" @click="closeConnections">✕</button>
+          </div>
+        </div>
+        <div class="conn-tabs">
+          <button class="conn-tab" :class="{ active: connTab === 'active' }" @click="connTab = 'active'">
+            活动连接 <span class="conn-tab-badge">{{ connSnapshot?.active?.length || 0 }}</span>
+          </button>
+          <button class="conn-tab" :class="{ active: connTab === 'closed' }" @click="connTab = 'closed'">
+            最近关闭 <span class="conn-tab-badge">{{ connSnapshot?.closed?.length || 0 }}</span>
+          </button>
+          <div class="tool-spacer"></div>
+          <span class="muted">每秒自动刷新</span>
+        </div>
+        <div class="modal-body conn-body">
+          <div v-if="connLoading" class="muted conn-empty">加载中…</div>
+          <div v-else-if="connList.length === 0" class="conn-empty muted">
+            {{ connTab === 'active' ? '当前没有活动连接' : '没有最近关闭的连接' }}
+          </div>
+
+          <div v-for="c in connList" :key="c.id" class="conn-row" :class="{ open: connExpanded[c.id] }">
+            <div class="conn-summary" @click="toggleConnExpand(c.id)">
+              <span class="conn-net" :class="netClass(c.network)">{{ (c.network || 'tcp').toUpperCase() }}</span>
+              <div class="conn-main">
+                <div class="conn-host-line">
+                  <span class="conn-host" :title="c.destination">{{ c.destination || '—' }}</span>
+                  <span v-if="c.protocol" class="meta-tag">{{ c.protocol }}</span>
+                </div>
+                <div class="conn-sub">
+                  <span class="conn-chain" :title="c.chain?.join(' → ')">{{ (c.chain_names?.length ? c.chain_names : [c.outbound_name || c.outbound]).join(' → ') }}</span>
+                  <span class="conn-sep">·</span>
+                  <span>{{ c.source || '—' }}</span>
+                </div>
+              </div>
+              <div class="conn-stats">
+                <span class="conn-stat up" title="上传">↑ {{ fmtBytes(c.upload) }}</span>
+                <span class="conn-stat down" title="下载">↓ {{ fmtBytes(c.download) }}</span>
+                <span class="conn-stat dur" :title="c.state === 'closed' ? '持续时长' : '已持续'">{{ fmtDuration(c.duration_ms) }}</span>
+              </div>
+              <span class="conn-chev">{{ connExpanded[c.id] ? '▾' : '▸' }}</span>
+              <button v-if="c.state === 'active'" class="small ghost danger conn-kill" title="断开此连接" @click.stop="disconnectOne(c)">断开</button>
+            </div>
+
+            <div v-if="connExpanded[c.id]" class="conn-detail">
+              <div class="conn-grid">
+                <div class="cd-item"><span>目标</span><b>{{ c.destination || '—' }}</b></div>
+                <div class="cd-item"><span>域名</span><b>{{ c.domain || '—' }}</b></div>
+                <div class="cd-item"><span>目标 IP</span><b>{{ c.destination_ip || '—' }}</b></div>
+                <div class="cd-item"><span>端口</span><b>{{ c.port || '—' }}</b></div>
+                <div class="cd-item"><span>来源</span><b>{{ c.source || '—' }}</b></div>
+                <div class="cd-item"><span>来源 IP</span><b>{{ c.source_ip || '—' }}</b></div>
+                <div class="cd-item"><span>来源端口</span><b>{{ c.source_port || '—' }}</b></div>
+                <div class="cd-item"><span>网络</span><b>{{ (c.network || 'tcp').toUpperCase() }}</b></div>
+                <div class="cd-item"><span>入站</span><b>{{ c.inbound_type }}{{ c.inbound ? ' / ' + c.inbound : '' }}</b></div>
+                <div class="cd-item"><span>嗅探协议</span><b>{{ c.protocol || '—' }}</b></div>
+                <div class="cd-item"><span>出站</span><b>{{ c.outbound_name || c.outbound || '—' }}<template v-if="c.outbound_type"> ({{ c.outbound_type }})</template></b></div>
+                <div class="cd-item"><span>出站链</span><b>{{ (c.chain_names?.length ? c.chain_names : c.chain)?.join(' → ') || '—' }}</b></div>
+                <div class="cd-item wide"><span>匹配规则</span><b class="mono">{{ c.rule || '—' }}</b></div>
+                <div class="cd-item wide" v-if="c.action"><span>规则动作</span><b class="mono">{{ c.action }}</b></div>
+                <div class="cd-item" v-if="c.process"><span>进程</span><b>{{ c.process }}</b></div>
+                <div class="cd-item"><span>上传</span><b>{{ fmtBytes(c.upload) }} ({{ c.upload }} B)</b></div>
+                <div class="cd-item"><span>下载</span><b>{{ fmtBytes(c.download) }} ({{ c.download }} B)</b></div>
+                <div class="cd-item"><span>持续时长</span><b>{{ fmtDuration(c.duration_ms) }}</b></div>
+                <div class="cd-item"><span>开始时间</span><b>{{ fmtDateTime(c.created_at) }}</b></div>
+                <div class="cd-item" v-if="c.closed_at"><span>关闭时间</span><b>{{ fmtDateTime(c.closed_at) }}</b></div>
+                <div class="cd-item wide"><span>连接 ID</span><b class="mono">{{ c.id }}</b></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Toast -->
     <transition name="toast">
       <div v-if="toast" class="toast" :class="'toast-' + toast.type">{{ toast.msg }}</div>
@@ -917,7 +1147,6 @@ anytls://密码@host:443?…"></textarea>
   color: #fff; font-weight: 700; font-size: 16px;
 }
 .brand-name { font-weight: 600; font-size: 15px; line-height: 1.2; }
-.brand-sub { color: var(--text-2); font-size: 11px; }
 
 .status-chips { display: flex; align-items: center; gap: 8px; flex: 1; }
 .chip {
@@ -926,9 +1155,12 @@ anytls://密码@host:443?…"></textarea>
   background: var(--bg-3); border: 1px solid var(--border);
   font-size: 12px; color: var(--text-2);
 }
-.chip.on { color: var(--green); border-color: rgba(53,195,125,.35); background: rgba(53,195,125,.08); }
+.chip.on { color: var(--green); border-color: var(--green-soft-border); background: var(--green-soft-bg); }
 .chip .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .chip.rate { font-variant-numeric: tabular-nums; color: var(--text); }
+button.chip-btn { cursor: pointer; font: inherit; font-size: 12px; transition: background .15s, border-color .15s, color .15s; }
+button.chip-btn:hover { background: var(--hover-bg); border-color: var(--border-hover); color: var(--text); }
+.chip-btn .chev { color: var(--text-2); font-size: 13px; line-height: 1; }
 
 .top-actions { display: flex; align-items: center; gap: 10px; }
 
@@ -948,12 +1180,12 @@ anytls://密码@host:443?…"></textarea>
   background: transparent; border: none; text-align: left; color: var(--text-2);
 }
 .nav-item:hover { background: var(--bg-3); color: var(--text); }
-.nav-item.active { background: rgba(79,140,255,.14); color: var(--accent); font-weight: 600; }
+.nav-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .badge {
   font-size: 11px; padding: 1px 7px; border-radius: 10px;
   background: var(--bg-3); color: var(--text-2);
 }
-.nav-item.active .badge { background: rgba(79,140,255,.25); color: var(--accent); }
+.nav-item.active .badge { background: var(--accent-soft-strong); color: var(--accent); }
 
 .side-card { background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; }
 .side-title { font-size: 12px; color: var(--text-2); margin-bottom: 8px; }
@@ -968,7 +1200,7 @@ anytls://密码@host:443?…"></textarea>
 }
 .switch::after {
   content: ''; position: absolute; top: 2px; left: 2px; width: 15px; height: 15px;
-  border-radius: 50%; background: #9aa3b8; transition: transform .2s, background .2s;
+  border-radius: 50%; background: var(--switch-knob); transition: transform .2s, background .2s;
 }
 .switch:checked { background: var(--accent); border-color: var(--accent); }
 .switch:checked::after { transform: translateX(17px); background: #fff; }
@@ -992,7 +1224,7 @@ anytls://密码@host:443?…"></textarea>
 .tool-select { width: 150px; padding: 4px 8px; font-size: 12px; }
 .tool-spacer { flex: 1; }
 button.toggle { background: transparent; color: var(--text-2); }
-button.toggle.on { color: var(--accent); border-color: rgba(79,140,255,.5); background: rgba(79,140,255,.1); }
+button.toggle.on { color: var(--accent); border-color: var(--accent-border-soft); background: var(--accent-soft); }
 .test-progress { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .test-progress .tp-ok { color: var(--green); margin-left: 4px; }
 .test-progress .tp-fail { color: var(--red); margin-left: 4px; }
@@ -1010,8 +1242,8 @@ button.toggle.on { color: var(--accent); border-color: rgba(79,140,255,.5); back
   background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius);
   cursor: pointer; transition: border-color .15s, background .15s;
 }
-.node:hover { border-color: #3a4158; background: var(--bg-3); }
-.node.selected { border-color: var(--accent); background: rgba(79,140,255,.08); }
+.node:hover { border-color: var(--border-hover); background: var(--bg-3); }
+.node.selected { border-color: var(--accent); background: var(--accent-soft); }
 .node.invalid { opacity: .6; }
 .node-rank { width: 22px; text-align: right; font-size: 11px; color: var(--text-2); flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .node-name-line { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
@@ -1021,10 +1253,10 @@ button.toggle.on { color: var(--accent); border-color: rgba(79,140,255,.5); back
 .speed-val { font-weight: 600; min-width: 70px; text-align: right; }
 .delay-val.good, .speed-val.good { color: var(--green); }
 .delay-val.mid, .speed-val.mid { color: var(--yellow); }
-.delay-val.slow, .speed-val.slow { color: #ff9b52; }
+.delay-val.slow, .speed-val.slow { color: var(--orange); }
 .delay-val.bad { color: var(--red); }
 .node-radio {
-  width: 17px; height: 17px; border-radius: 50%; border: 2px solid #46506a;
+  width: 17px; height: 17px; border-radius: 50%; border: 2px solid var(--radio-border);
   display: flex; align-items: center; justify-content: center; flex-shrink: 0;
 }
 .node.selected .node-radio { border-color: var(--accent); }
@@ -1038,11 +1270,11 @@ button.toggle.on { color: var(--accent); border-color: rgba(79,140,255,.5); back
 .node-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .node-meta { color: var(--text-2); font-size: 12px; margin-top: 2px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .meta-tag { font-size: 10px; padding: 0 5px; border-radius: 3px; background: var(--bg-3); border: 1px solid var(--border); color: var(--text-2); }
-.meta-tag.src { color: var(--yellow); border-color: rgba(240,181,74,.35); }
+.meta-tag.src { color: var(--yellow); border-color: var(--yellow-border); }
 .delay { min-width: 62px; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; }
 .delay.good { color: var(--green); }
 .delay.mid { color: var(--yellow); }
-.delay.slow { color: #ff9b52; }
+.delay.slow { color: var(--orange); }
 .delay.bad { color: var(--red); }
 .node-actions { display: flex; gap: 4px; flex-shrink: 0; }
 
@@ -1061,23 +1293,23 @@ button.toggle.on { color: var(--accent); border-color: rgba(79,140,255,.5); back
 /* 日志 */
 .log-box {
   flex: 1; overflow-y: auto;
-  background: #0d0f14; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--log-bg); border: 1px solid var(--border); border-radius: var(--radius);
   padding: 10px 12px;
   font-family: "Cascadia Mono", "JetBrains Mono", Consolas, monospace; font-size: 12px;
   user-select: text;
 }
 .log-line { display: flex; gap: 10px; padding: 2px 0; line-height: 1.5; }
-.log-time { color: #5b6478; flex-shrink: 0; }
+.log-time { color: var(--log-time); flex-shrink: 0; }
 .log-level { width: 46px; flex-shrink: 0; font-weight: 600; }
 .log-msg { white-space: pre-wrap; word-break: break-all; }
-.lv-info .log-level { color: #5ea1ff; }
+.lv-info .log-level { color: var(--log-info); }
 .lv-warn .log-level { color: var(--yellow); }
 .lv-error .log-level { color: var(--red); }
-.lv-debug .log-level { color: #8b93a7; }
+.lv-debug .log-level { color: var(--text-2); }
 
 /* 弹窗 */
 .modal-mask {
-  position: fixed; inset: 0; background: rgba(5,7,12,.6);
+  position: fixed; inset: 0; background: var(--mask);
   display: flex; align-items: center; justify-content: center; z-index: 50;
 }
 .modal {
@@ -1086,13 +1318,79 @@ button.toggle.on { color: var(--accent); border-color: rgba(79,140,255,.5); back
   display: flex; flex-direction: column;
 }
 .modal.wide { width: 780px; }
+.modal.xl { width: 960px; max-width: calc(100vw - 40px); height: calc(100vh - 80px); }
 .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--border); font-weight: 600; }
 .modal-body { padding: 16px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
 .modal-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 18px; border-top: 1px solid var(--border); }
+
+/* 连接详情 */
+.conn-head { display: flex; align-items: baseline; gap: 10px; }
+.conn-head-count { font-size: 12px; font-weight: 400; color: var(--text-2); }
+.conn-tabs {
+  display: flex; align-items: center; gap: 4px; flex-shrink: 0;
+  padding: 8px 18px; border-bottom: 1px solid var(--border);
+}
+.conn-tab {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 12px; border-radius: 7px; font-size: 13px;
+  background: transparent; border: 1px solid transparent; color: var(--text-2);
+}
+.conn-tab:hover { background: var(--hover-bg); color: var(--text); }
+.conn-tab.active { background: var(--accent-soft); border-color: var(--accent-border-soft); color: var(--accent); font-weight: 600; }
+.conn-tab-badge {
+  font-size: 11px; font-weight: 500; padding: 1px 7px; border-radius: 10px;
+  background: var(--bg-3); color: var(--text-2); font-variant-numeric: tabular-nums;
+}
+.conn-tab.active .conn-tab-badge { background: var(--accent-soft-strong); color: var(--accent); }
+.conn-body { padding-top: 10px; gap: 6px; }
+.conn-empty { padding: 40px 0; text-align: center; font-size: 13px; }
+.conn-row {
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg-2); transition: border-color .15s;
+}
+.conn-row.open { border-color: var(--border-hover); }
+.conn-summary { display: flex; align-items: center; gap: 10px; padding: 9px 12px; cursor: pointer; border-radius: 8px; }
+.conn-summary:hover { background: var(--hover-bg); }
+.conn-net {
+  flex-shrink: 0; width: 44px; text-align: center;
+  font-size: 10px; font-weight: 700; letter-spacing: .3px;
+  padding: 2px 0; border-radius: 4px;
+}
+.conn-net.tcp { color: var(--kind-vless, var(--accent)); background: var(--accent-soft); }
+.conn-net.udp { color: var(--orange); background: rgba(201,98,26,.12); }
+.conn-main { flex: 1; min-width: 0; }
+.conn-host-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.conn-host { font-weight: 500; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conn-sub {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+  margin-top: 2px; font-size: 12px; color: var(--text-2);
+}
+.conn-chain { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conn-sep { opacity: .5; }
+.conn-sub > span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conn-stats { display: flex; align-items: center; gap: 12px; flex-shrink: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
+.conn-stat { white-space: nowrap; color: var(--text); }
+.conn-stat.up { color: var(--accent); min-width: 70px; text-align: right; }
+.conn-stat.down { color: var(--green); min-width: 70px; text-align: right; }
+.conn-stat.dur { color: var(--text-2); min-width: 64px; text-align: right; }
+.conn-chev { flex-shrink: 0; width: 14px; text-align: center; color: var(--text-2); font-size: 11px; }
+.conn-kill { flex-shrink: 0; }
+.conn-detail {
+  padding: 2px 12px 12px 66px;
+  border-top: 1px solid var(--border);
+  margin-top: 2px;
+  padding-top: 10px;
+}
+.conn-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 18px; }
+.cd-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; user-select: text; }
+.cd-item.wide { grid-column: 1 / -1; }
+.cd-item > span { font-size: 11px; color: var(--text-2); }
+.cd-item > b { font-weight: 500; font-size: 12px; word-break: break-all; }
+.cd-item > b.mono { font-family: "Cascadia Mono", Consolas, monospace; font-size: 11.5px; }
 .config-pre {
   margin: 0; white-space: pre-wrap; word-break: break-all;
   font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px;
-  color: #c4cbe0; user-select: text;
+  color: var(--pre-text); user-select: text;
 }
 
 /* Toast */
@@ -1100,10 +1398,10 @@ button.toggle.on { color: var(--accent); border-color: rgba(79,140,255,.5); back
   position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
   padding: 9px 20px; border-radius: 8px; z-index: 99;
   background: var(--bg-3); border: 1px solid var(--border);
-  box-shadow: 0 8px 24px rgba(0,0,0,.4); font-size: 13px;
+  box-shadow: 0 8px 24px var(--shadow); font-size: 13px;
 }
-.toast-error { border-color: rgba(239,91,91,.5); color: #ff9d9d; }
-.toast-warn { border-color: rgba(240,181,74,.5); color: #ffd27d; }
+.toast-error { border-color: var(--red-border); color: var(--toast-error); }
+.toast-warn { border-color: var(--yellow-border); color: var(--toast-warn); }
 .toast-enter-active, .toast-leave-active { transition: opacity .2s, transform .2s; }
 .toast-enter-from, .toast-leave-to { opacity: 0; transform: translate(-50%, 8px); }
 </style>

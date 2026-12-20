@@ -1,16 +1,98 @@
 :root {
+  color-scheme: light;
+  --bg: #f4f6fa;
+  --bg-2: #ffffff;
+  --bg-3: #eef1f6;
+  --border: #dfe4ee;
+  --border-hover: #c3cbd9;
+  --hover-bg: #e7ebf3;
+  --input-bg: #ffffff;
+  --text: #1b2130;
+  --text-2: #6b7488;
+  --accent: #2f6fe6;
+  --accent-2: #245cc4;
+  --accent-soft: rgba(47,111,230,.10);
+  --accent-soft-strong: rgba(47,111,230,.18);
+  --accent-border-soft: rgba(47,111,230,.45);
+  --green: #12914f;
+  --green-soft-bg: rgba(18,145,79,.09);
+  --green-soft-border: rgba(18,145,79,.35);
+  --red: #d93a3a;
+  --red-border: rgba(217,58,58,.5);
+  --danger-text: #cf3535;
+  --danger-hover-bg: #fdecec;
+  --danger-hover-border: #f0b9b9;
+  --yellow: #b3771a;
+  --yellow-border: rgba(179,119,26,.35);
+  --orange: #c9621a;
+  --scrollbar: #c6cddb;
+  --radio-border: #b9c2d3;
+  --switch-knob: #97a1b5;
+  --log-bg: #fbfcfe;
+  --log-time: #9aa3b5;
+  --log-info: #2f6fe6;
+  --pre-text: #2a3142;
+  --mask: rgba(20, 28, 45, .35);
+  --shadow: rgba(20, 30, 60, .16);
+  --toast-error: #c22f2f;
+  --toast-warn: #9c6712;
+  --kind-vless: #2f6fe6;
+  --kind-vmess: #7a4fe0;
+  --kind-trojan: #129a56;
+  --kind-shadowsocks: #b3771a;
+  --kind-hysteria2: #d34b90;
+  --kind-tuic: #0d9198;
+  --kind-anytls: #d96f27;
+  --kind-default: #6b7488;
+  --radius: 10px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #14161c;
   --bg-2: #1b1e27;
   --bg-3: #232735;
   --border: #2c3142;
+  --border-hover: #3a4158;
+  --hover-bg: #2b3042;
+  --input-bg: #14161c;
   --text: #e6e9f2;
   --text-2: #8b93a7;
   --accent: #4f8cff;
   --accent-2: #3a6fd8;
+  --accent-soft: rgba(79,140,255,.10);
+  --accent-soft-strong: rgba(79,140,255,.25);
+  --accent-border-soft: rgba(79,140,255,.5);
   --green: #35c37d;
+  --green-soft-bg: rgba(53,195,125,.08);
+  --green-soft-border: rgba(53,195,125,.35);
   --red: #ef5b5b;
+  --red-border: rgba(239,91,91,.5);
+  --danger-text: #ff8080;
+  --danger-hover-bg: #3a2328;
+  --danger-hover-border: #5a3038;
   --yellow: #f0b54a;
-  --radius: 10px;
+  --yellow-border: rgba(240,181,74,.35);
+  --orange: #ff9b52;
+  --scrollbar: #2f3546;
+  --radio-border: #46506a;
+  --switch-knob: #9aa3b8;
+  --log-bg: #0d0f14;
+  --log-time: #5b6478;
+  --log-info: #5ea1ff;
+  --pre-text: #c4cbe0;
+  --mask: rgba(5,7,12,.6);
+  --shadow: rgba(0,0,0,.4);
+  --toast-error: #ff9d9d;
+  --toast-warn: #ffd27d;
+  --kind-vless: #4f8cff;
+  --kind-vmess: #9b6cff;
+  --kind-trojan: #35c37d;
+  --kind-shadowsocks: #f0b54a;
+  --kind-hysteria2: #ff7ab6;
+  --kind-tuic: #3ec7c7;
+  --kind-anytls: #ff9b52;
+  --kind-default: #8b93a7;
 }
 
 * { box-sizing: border-box; }
@@ -40,19 +122,20 @@ button {
   cursor: pointer;
   transition: background .15s, border-color .15s, opacity .15s;
 }
-button:hover { background: #2b3042; border-color: #3a4158; }
+button:hover { background: var(--hover-bg); border-color: var(--border-hover); }
 button:disabled { opacity: .45; cursor: not-allowed; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-button.primary:hover { background: var(--accent-2); }
-button.danger { color: #ff8080; }
-button.danger:hover { background: #3a2328; border-color: #5a3038; }
+button.primary:hover { background: var(--accent-2); border-color: var(--accent-2); }
+button.danger { color: var(--danger-text); }
+button.danger:hover { background: var(--danger-hover-bg); border-color: var(--danger-hover-border); }
 button.ghost { background: transparent; }
+button.ghost:hover { background: var(--hover-bg); }
 button.small { padding: 3px 9px; font-size: 12px; border-radius: 5px; }
 
 input, select, textarea {
   font: inherit;
   color: var(--text);
-  background: var(--bg);
+  background: var(--input-bg);
   border: 1px solid var(--border);
   border-radius: 7px;
   padding: 7px 10px;
@@ -61,8 +144,10 @@ input, select, textarea {
   user-select: text;
 }
 input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+input::placeholder, textarea::placeholder { color: var(--text-2); opacity: .7; }
+select option { background: var(--bg-2); color: var(--text); }
 textarea { resize: vertical; }
 
 ::-webkit-scrollbar { width: 9px; height: 9px; }
-::-webkit-scrollbar-thumb { background: #2f3546; border-radius: 5px; border: 2px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 5px; border: 2px solid transparent; background-clip: content-box; }
 ::-webkit-scrollbar-track { background: transparent; }

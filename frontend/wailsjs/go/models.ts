@@ -1,5 +1,99 @@
 export namespace engine {
 	
+	export class ConnectionInfo {
+	    id: string;
+	    state: string;
+	    network: string;
+	    inbound: string;
+	    inbound_type: string;
+	    source: string;
+	    source_ip: string;
+	    source_port: number;
+	    destination: string;
+	    destination_ip: string;
+	    domain: string;
+	    port: number;
+	    protocol: string;
+	    rule: string;
+	    action: string;
+	    outbound: string;
+	    outbound_name: string;
+	    outbound_type: string;
+	    chain: string[];
+	    chain_names: string[];
+	    upload: number;
+	    download: number;
+	    created_at: number;
+	    closed_at?: number;
+	    duration_ms: number;
+	    process?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ConnectionInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.state = source["state"];
+	        this.network = source["network"];
+	        this.inbound = source["inbound"];
+	        this.inbound_type = source["inbound_type"];
+	        this.source = source["source"];
+	        this.source_ip = source["source_ip"];
+	        this.source_port = source["source_port"];
+	        this.destination = source["destination"];
+	        this.destination_ip = source["destination_ip"];
+	        this.domain = source["domain"];
+	        this.port = source["port"];
+	        this.protocol = source["protocol"];
+	        this.rule = source["rule"];
+	        this.action = source["action"];
+	        this.outbound = source["outbound"];
+	        this.outbound_name = source["outbound_name"];
+	        this.outbound_type = source["outbound_type"];
+	        this.chain = source["chain"];
+	        this.chain_names = source["chain_names"];
+	        this.upload = source["upload"];
+	        this.download = source["download"];
+	        this.created_at = source["created_at"];
+	        this.closed_at = source["closed_at"];
+	        this.duration_ms = source["duration_ms"];
+	        this.process = source["process"];
+	    }
+	}
+	export class ConnectionSnapshot {
+	    active: ConnectionInfo[];
+	    closed: ConnectionInfo[];
+	
+	    static createFrom(source: any = {}) {
+	        return new ConnectionSnapshot(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.active = this.convertValues(source["active"], ConnectionInfo);
+	        this.closed = this.convertValues(source["closed"], ConnectionInfo);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 	export class LogEntry {
 	    time: string;
 	    level: string;
@@ -87,6 +181,7 @@ export namespace engine {
 	    mode: string;
 	    selected: string;
 	    system_proxy: boolean;
+	    git_proxy: boolean;
 	    clash_api: boolean;
 	    clash_api_addr: string;
 	    clash_api_secret: string;
@@ -98,6 +193,7 @@ export namespace engine {
 	    sort_by: string;
 	    auto_switch_best: boolean;
 	    auto_switch_interval: number;
+	    theme: string;
 	    direct_domains: string[];
 	
 	    static createFrom(source: any = {}) {
@@ -110,6 +206,7 @@ export namespace engine {
 	        this.mode = source["mode"];
 	        this.selected = source["selected"];
 	        this.system_proxy = source["system_proxy"];
+	        this.git_proxy = source["git_proxy"];
 	        this.clash_api = source["clash_api"];
 	        this.clash_api_addr = source["clash_api_addr"];
 	        this.clash_api_secret = source["clash_api_secret"];
@@ -121,6 +218,7 @@ export namespace engine {
 	        this.sort_by = source["sort_by"];
 	        this.auto_switch_best = source["auto_switch_best"];
 	        this.auto_switch_interval = source["auto_switch_interval"];
+	        this.theme = source["theme"];
 	        this.direct_domains = source["direct_domains"];
 	    }
 	}
@@ -358,6 +456,8 @@ export namespace main {
 	    version: string;
 	    data_dir: string;
 	    sys_proxy: boolean;
+	    git_proxy: boolean;
+	    git_proxy_url: string;
 	    total: number;
 	    test: engine.TestProgress;
 	
@@ -373,6 +473,8 @@ export namespace main {
 	        this.version = source["version"];
 	        this.data_dir = source["data_dir"];
 	        this.sys_proxy = source["sys_proxy"];
+	        this.git_proxy = source["git_proxy"];
+	        this.git_proxy_url = source["git_proxy_url"];
 	        this.total = source["total"];
 	        this.test = this.convertValues(source["test"], engine.TestProgress);
 	    }

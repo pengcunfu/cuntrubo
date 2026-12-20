@@ -17,6 +17,7 @@
 ├── sysproxy_{windows,linux}.go 系统代理设置（注册表 / gsettings）
 ├── open_{windows,linux}.go     打开数据目录
 ├── internal/engine/            核心：配置生成、引擎生命周期、存储、解析、订阅
+├── internal/gitproxy/          Git 全局代理设置（git config --global http.proxy / https.proxy）
 ├── cmd/cuntrubo-cli/           CLI 入口、daemon 与控制端口
 ├── frontend/                   Vue 3 界面
 ├── build/                      Wails 构建资源
@@ -59,6 +60,12 @@ chmod +x cuntrubo-cli-linux-amd64
 export http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890
 # 或测试
 curl -x http://127.0.0.1:7890 -sI https://www.google.com | head -1
+
+# 让 Git 走代理（写入 git config --global http.proxy / https.proxy）
+./cuntrubo-cli-linux-amd64 gitproxy on
+# 等价于手动执行：
+# git config --global http.proxy http://127.0.0.1:7890
+# git config --global https.proxy http://127.0.0.1:7890
 ```
 
 ### 常用命令
@@ -84,6 +91,7 @@ cuntrubo-cli autoswitch [on|off] [分钟] 自动切换最佳节点（定时巡�
 cuntrubo-cli mode [rule|global|direct] 查看/切换路由模式（运行中会重启 daemon）
 cuntrubo-cli listen [addr]             查看/设置混合代理监听地址（运行中重启）
 cuntrubo-cli direct [add|remove|reset] 查看/维护规则模式的直连域名后缀
+cuntrubo-cli gitproxy [on|off]         查看/开关 Git 全局代理（git config --global http.proxy / https.proxy）
 cuntrubo-cli config                    打印生成的 sing-box 配置（脱敏）
 cuntrubo-cli test                      本地自测：监听地址 + 配置校验 + 运行状态
 cuntrubo-cli version                   版本
@@ -129,11 +137,13 @@ sudo journalctl -u cuntrubo -f
   - **自动切换最佳节点**：开启后每 10 分钟（间隔可配）巡检一次，自动切到速度/延迟最优的节点
   - **全部测速**：并发对全部节点做延迟 + 下行速度测试，带进度条，结果显示在节点行内
 - **订阅 / 导入页**：订阅 URL 导入（自动以域名为来源名）、已导入订阅列表与移除、多条分享链接粘贴导入
-- **设置页**：监听地址、日志级别、延迟/测速 URL、自动切换巡检间隔、启动自动设置系统代理、启动时自动运行、隐藏失效节点、自动切换最佳节点、Clash API 开关与地址/密钥、直连域名后缀列表
+- **设置页**：监听地址、日志级别、延迟/测速 URL、自动切换巡检间隔、启动自动设置系统代理、启动自动设置 Git 代理、启动时自动运行、隐藏失效节点、自动切换最佳节点、Clash API 开关与地址/密钥、直连域名后缀列表
 - **日志页**：实时日志（按级别/关键字过滤、清空）
-- **侧栏**：运行状态卡片（监听地址、当前节点、模式、累计流量）、系统代理开关
+- **侧栏**：运行状态卡片（监听地址、当前节点、模式、累计流量）、系统代理开关、Git 代理开关
 
 系统代理：开启后写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`（`ProxyEnable=1`、`ProxyServer`、`ProxyOverride` 绕过本地地址）并广播刷新；关闭窗口/停止代理时自动清除，避免残留。
+
+Git 代理：开启后写入用户级 Git 配置 `git config --global http.proxy / https.proxy`（值为当前混合代理地址，如 `http://127.0.0.1:7890`），对 `git clone/fetch/push` 等 HTTPS 远端生效；关闭代理/关闭窗口时自动清除。命令行同样可用 `cuntrubo-cli gitproxy on|off`。
 
 ### 本地构建
 
