@@ -94,6 +94,10 @@ export function SetMode(arg1) {
   return window['go']['main']['App']['SetMode'](arg1);
 }
 
+export function SetSmartRoute(arg1) {
+  return window['go']['main']['App']['SetSmartRoute'](arg1);
+}
+
 export function SetSortBy(arg1) {
   return window['go']['main']['App']['SetSortBy'](arg1);
 }

@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"time"
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
@@ -345,6 +346,24 @@ func (a *App) ResetDirectDomains() error {
 	return a.UpdateDirectDomains(engine.BuiltinDirectDomains())
 }
 
+// SetSmartRoute 开关智能分流（内置国内域名/IP 规则集）；运行中立即重载引擎生效。
+func (a *App) SetSmartRoute(enabled bool) error {
+	a.store.UpdateSettings(func(s *engine.Settings) { s.SmartRoute = enabled })
+	if a.engine.Running() {
+		if err := a.engine.Reload(); err != nil {
+			return err
+		}
+		if a.sysProxyOnSafe() {
+			_ = a.enableSystemProxy()
+		}
+		if a.store.Settings().GitProxy {
+			_ = a.enableGitProxy()
+		}
+	}
+	a.updateTray()
+	return nil
+}
+
 // AddProfile 手动添加/编辑节点。ID 为空表示新增。
 func (a *App) AddProfile(p engine.Profile) (engine.Profile, error) {
 	p.Name = strings.TrimSpace(p.Name)
@@ -507,8 +526,8 @@ func (a *App) UpdateSettings(s engine.Settings) error {
 	a.store.UpdateSettings(func(cur *engine.Settings) {
 		*cur = s
 	})
-	if old.ListenAddr != s.ListenAddr && oldRunning {
-		// 监听端口变化需要重启
+	if oldRunning && (old.ListenAddr != s.ListenAddr || old.SmartRoute != s.SmartRoute) {
+		// 监听端口或智能分流开关变化需要重启
 		if err := a.engine.Reload(); err != nil {
 			return err
 		}
@@ -546,6 +565,7 @@ func (a *App) TestSpeed(id string) (int64, error) {
 			res = engine.TestResult{ID: id}
 		}
 		res.SpeedBps = bps
+		res.SpeedTestedAt = time.Now().Unix()
 		a.engine.Results.Set(res)
 		_ = a.engine.Results.Save()
 	}

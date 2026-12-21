@@ -65,6 +65,7 @@ type Settings struct {
 	AutoSwitchInterval   int      `json:"auto_switch_interval"` // 自动切换巡检间隔（分钟）
 	Theme                string   `json:"theme"`                // 界面主题：light / dark
 	DirectDomains        []string `json:"direct_domains"`       // 直连域名后缀（内置 + 自定义）
+	SmartRoute           bool     `json:"smart_route"`          // 智能分流：国内域名/IP 规则集直连、国外域名走代理
 }
 
 // DefaultSettings 返回默认设置。
@@ -85,6 +86,7 @@ func DefaultSettings() Settings {
 		AutoSwitchInterval:   10,
 		Theme:                "light",
 		DirectDomains:        BuiltinDirectDomains(),
+		SmartRoute:           true,
 	}
 }
 

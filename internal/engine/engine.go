@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box"
@@ -23,7 +24,7 @@ import (
 )
 
 // Version 应用版本号。
-const Version = "0.1.7"
+const Version = "0.1.14"
 
 const maxLogLines = 1000
 
@@ -45,13 +46,13 @@ type TrafficStats struct {
 
 // Status 是运行状态快照。
 type Status struct {
-	Running   bool         `json:"running"`
-	Mode      string       `json:"mode"`
-	Listen    string       `json:"listen"`
-	Selected  string       `json:"selected"`
-	SelectedName string    `json:"selected_name"`
-	StartedAt string       `json:"started_at"`
-	Traffic   TrafficStats `json:"traffic"`
+	Running      bool         `json:"running"`
+	Mode         string       `json:"mode"`
+	Listen       string       `json:"listen"`
+	Selected     string       `json:"selected"`
+	SelectedName string       `json:"selected_name"`
+	StartedAt    string       `json:"started_at"`
+	Traffic      TrafficStats `json:"traffic"`
 }
 
 // Selector 是 sing-box selector 出站暴露的方法子集。
@@ -184,9 +185,16 @@ type Engine struct {
 	prevDown  int64
 	watchStop chan struct{}
 
-	autoStop  chan struct{}
-	delayStop chan struct{}
-	delayMu   sync.Mutex // 串行化 TestDelays 批次（后台实时刷新与自动切换巡检）
+	autoStop   chan struct{}
+	autoCancel context.CancelFunc
+	delayStop  chan struct{}
+	delayMu    sync.Mutex // 串行化 TestDelays 批次（后台实时刷新与自动切换巡检）
+
+	// 自动切换状态
+	autoMu         sync.Mutex
+	autoFailCount  int         // 当前节点连续探活失败次数
+	autoLastSwitch time.Time   // 上次自动切换时间（用于最小驻留时间）
+	autoBusy       atomic.Bool // 自动切换巡检/测速进行中（后台延迟刷新让路）
 }
 
 // NewEngine 创建引擎。
@@ -232,7 +240,7 @@ func (e *Engine) startLocked() (changed bool, err error) {
 	settings := e.Store.Settings()
 	profiles := e.Store.Profiles()
 
-	raw, err := buildConfig(settings, profiles, e.LogOutput)
+	raw, err := buildConfig(settings, profiles, e.LogOutput, e.Store.Dir())
 	if err != nil {
 		return false, err
 	}
@@ -247,8 +255,9 @@ func (e *Engine) startLocked() (changed bool, err error) {
 		options.Experimental = &option.ExperimentalOptions{}
 	}
 	options.Experimental.CacheFile = &option.CacheFileOptions{
-		Enabled: true,
-		Path:    e.Store.CachePath(),
+		Enabled:   true,
+		Path:      e.Store.CachePath(),
+		StoreRDRC: true, // 持久化规则集缓存，避免每次启动重新下载
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -293,7 +302,13 @@ func (e *Engine) startLocked() (changed bool, err error) {
 
 	// 启动自动切换巡检（若开启）
 	e.autoStop = make(chan struct{})
-	go e.watchAutoSwitch(e.autoStop)
+	autoCtx, autoCancel := context.WithCancel(ctx)
+	e.autoCancel = autoCancel
+	e.autoMu.Lock()
+	e.autoFailCount = 0
+	e.autoLastSwitch = time.Time{}
+	e.autoMu.Unlock()
+	go e.watchAutoSwitch(e.autoStop, autoCtx)
 
 	// 启动后台实时延迟刷新（设置关闭时循环空转）
 	e.delayStop = make(chan struct{})
@@ -326,6 +341,10 @@ func (e *Engine) stopLocked() (changed bool, err error) {
 	if e.autoStop != nil {
 		close(e.autoStop)
 		e.autoStop = nil
+	}
+	if e.autoCancel != nil {
+		e.autoCancel()
+		e.autoCancel = nil
 	}
 	if e.delayStop != nil {
 		close(e.delayStop)
@@ -428,22 +447,17 @@ func (e *Engine) DelayTest(id string) (uint16, error) {
 	res := TestResult{ID: id, TestedAt: time.Now().Unix()}
 	if err != nil {
 		res.Err = shortErr(err)
-		e.Results.Set(res)
+		e.storeDelayResult(res, true) // 保留上次速度
 		_ = e.Results.Save()
 		return 0, err
 	}
 	if delay == 0 {
-		res.Err = "测试超时"
-		e.Results.Set(res)
-		_ = e.Results.Save()
-		return 0, errors.New("测试超时")
+		// URLTest 成功但耗时不足 1ms（本地/极快链路）时返回 0，按 1ms 处理
+		delay = 1
 	}
 	res.OK = true
 	res.DelayMs = int(delay)
-	if old, ok := e.Results.Get(id); ok && old.SpeedBps > 0 {
-		res.SpeedBps = old.SpeedBps // 保留上次速度
-	}
-	e.Results.Set(res)
+	e.storeDelayResult(res, true) // 保留上次速度
 	_ = e.Results.Save()
 	return delay, nil
 }
@@ -455,7 +469,7 @@ func (e *Engine) ConfigPath() string {
 
 // WriteConfigFile 按当前设置与节点生成完整配置并写入配置文件，返回文件路径。
 func (e *Engine) WriteConfigFile() (string, error) {
-	raw, err := buildConfig(e.Store.Settings(), e.Store.Profiles(), e.LogOutput)
+	raw, err := buildConfig(e.Store.Settings(), e.Store.Profiles(), e.LogOutput, e.Store.Dir())
 	if err != nil {
 		return "", err
 	}
@@ -468,7 +482,7 @@ func (e *Engine) WriteConfigFile() (string, error) {
 
 // ConfigJSON 返回当前生成的 sing-box 配置（脱敏）。
 func (e *Engine) ConfigJSON() string {
-	raw, err := buildConfig(e.Store.Settings(), e.Store.Profiles(), e.LogOutput)
+	raw, err := buildConfig(e.Store.Settings(), e.Store.Profiles(), e.LogOutput, e.Store.Dir())
 	if err != nil {
 		return "{}"
 	}

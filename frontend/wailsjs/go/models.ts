@@ -200,6 +200,7 @@ export namespace engine {
 	    auto_switch_interval: number;
 	    theme: string;
 	    direct_domains: string[];
+	    smart_route: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new Settings(source);
@@ -230,6 +231,7 @@ export namespace engine {
 	        this.auto_switch_interval = source["auto_switch_interval"];
 	        this.theme = source["theme"];
 	        this.direct_domains = source["direct_domains"];
+	        this.smart_route = source["smart_route"];
 	    }
 	}
 	export class TrafficStats {
@@ -297,7 +299,10 @@ export namespace engine {
 	export class TestResult {
 	    id: string;
 	    delay_ms: number;
+	    delay_ewma?: number;
 	    speed_bps: number;
+	    speed_ewma?: number;
+	    speed_tested_at?: number;
 	    ok: boolean;
 	    err?: string;
 	    tested_at: number;
@@ -310,7 +315,10 @@ export namespace engine {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
 	        this.delay_ms = source["delay_ms"];
+	        this.delay_ewma = source["delay_ewma"];
 	        this.speed_bps = source["speed_bps"];
+	        this.speed_ewma = source["speed_ewma"];
+	        this.speed_tested_at = source["speed_tested_at"];
 	        this.ok = source["ok"];
 	        this.err = source["err"];
 	        this.tested_at = source["tested_at"];

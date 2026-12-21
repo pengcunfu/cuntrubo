@@ -37,8 +37,8 @@ func (e *Engine) runAutoDelay() {
 	if e.Store.Settings().AutoDelayInterval <= 0 || !e.Running() {
 		return
 	}
-	// 正在手动批量测速则跳过本轮，避免抢出口
-	if e.TestProgress().Running {
+	// 正在手动批量测速或自动切换巡检则跳过本轮，避免抢出口
+	if e.TestProgress().Running || e.autoBusy.Load() {
 		return
 	}
 	results, err := e.TestDelays(nil)

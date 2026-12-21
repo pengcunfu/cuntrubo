@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -44,6 +45,7 @@ type sbDNSServer struct {
 
 type sbDNSRule struct {
 	DomainSuffix []string `json:"domain_suffix,omitempty"`
+	RuleSet      []string `json:"rule_set,omitempty"`
 	Server       string   `json:"server,omitempty"`
 }
 
@@ -115,18 +117,36 @@ type sbObfs struct {
 
 type sbRoute struct {
 	Rules                 []sbRouteRule `json:"rules,omitempty"`
+	RuleSet               []sbRuleSet   `json:"rule_set,omitempty"`
 	Final                 string        `json:"final,omitempty"`
 	AutoDetectInterface   bool          `json:"auto_detect_interface,omitempty"`
 	DefaultDomainResolver string        `json:"default_domain_resolver,omitempty"`
 }
 
 type sbRouteRule struct {
-	Action        string   `json:"action,omitempty"`
-	Outbound      string   `json:"outbound,omitempty"`
-	Protocol      []string `json:"protocol,omitempty"`
-	DomainSuffix  []string `json:"domain_suffix,omitempty"`
-	IPIsPrivate   bool     `json:"ip_is_private,omitempty"`
-	Inbound       []string `json:"inbound,omitempty"`
+	Action       string   `json:"action,omitempty"`
+	Outbound     string   `json:"outbound,omitempty"`
+	Protocol     []string `json:"protocol,omitempty"`
+	DomainSuffix []string `json:"domain_suffix,omitempty"`
+	RuleSet      []string `json:"rule_set,omitempty"`
+	Server       string   `json:"server,omitempty"` // resolve 动作使用的 DNS 服务器
+	IPIsPrivate  bool     `json:"ip_is_private,omitempty"`
+	Inbound      []string `json:"inbound,omitempty"`
+}
+
+// sbRuleSet 定义远程规则集（sing-box rule_set）。
+type sbRuleSet struct {
+	Type           string        `json:"type"`
+	Tag            string        `json:"tag"`
+	Format         string        `json:"format,omitempty"`
+	URL            string        `json:"url,omitempty"`
+	InitialPath    string        `json:"initial_path,omitempty"`
+	UpdateInterval string        `json:"update_interval,omitempty"`
+	HTTPClient     *sbHTTPClient `json:"http_client,omitempty"`
+}
+
+type sbHTTPClient struct {
+	Detour string `json:"detour,omitempty"`
 }
 
 type sbExperimental struct {
@@ -153,10 +173,16 @@ const (
 func nodeTag(id string) string { return outTagPrefix + id }
 
 // buildConfig 根据当前设置与节点列表生成 sing-box 配置 JSON。
-func buildConfig(settings Settings, profiles []Profile, logPath string) ([]byte, error) {
+// dataDir 用于存放内置分流规则集；为空或 SmartRoute 关闭时退化为仅按直连域名后缀分流。
+func buildConfig(settings Settings, profiles []Profile, logPath string, dataDir string) ([]byte, error) {
 	la, err := parseListen(settings.ListenAddr)
 	if err != nil {
 		return nil, err
+	}
+
+	mode := settings.Mode
+	if mode != "global" && mode != "direct" {
+		mode = "rule"
 	}
 
 	cfg := sbConfig{
@@ -165,40 +191,6 @@ func buildConfig(settings Settings, profiles []Profile, logPath string) ([]byte,
 			Timestamp: true,
 			Output:    logPath,
 		},
-	}
-
-	// DNS：直连域名走本地 DNS，其余域名走 DoH。
-	// 远程 DoH 经代理出站（detour: proxy）访问 1.1.1.1，避免国内网络直接阻断 DoH，也避免拿到被污染的 IP。
-	remoteDNS := sbDNSServer{
-		Type: "https", Tag: "dns-remote",
-		Server: "1.1.1.1", ServerPort: 443, Path: "/dns-query",
-		TLS: &sbOutTLS{Enabled: true, ServerName: "cloudflare-dns.com"},
-	}
-	hasProxyGroup := len(profiles) > 0
-	useRemoteDNS := hasProxyGroup
-	if hasProxyGroup {
-		remoteDNS.Detour = groupMain
-	}
-	cfg.DNS = sbDNS{
-		Servers: []sbDNSServer{
-			{Type: "local", Tag: "dns-local"},
-			remoteDNS,
-		},
-		Final: "dns-remote",
-	}
-	if len(settings.DirectDomains) > 0 {
-		cfg.DNS.Rules = append(cfg.DNS.Rules, sbDNSRule{
-			DomainSuffix: append([]string{}, settings.DirectDomains...),
-			Server:       "dns-local",
-		})
-	}
-	if !useRemoteDNS {
-		cfg.DNS.Final = "dns-local"
-	}
-
-	// 入口：混合代理（HTTP + SOCKS5 同端口）。
-	cfg.Inbounds = []sbInbound{
-		{Type: "mixed", Tag: "mixed-in", Listen: la.host, ListenPort: la.port},
 	}
 
 	// 出站：direct + 各节点。
@@ -213,13 +205,9 @@ func buildConfig(settings Settings, profiles []Profile, logPath string) ([]byte,
 	}
 	cfg.Outbounds = append(cfg.Outbounds, sbOutbound{Type: "direct", Tag: "direct"})
 
-	mode := settings.Mode
-	if mode != "global" && mode != "direct" {
-		mode = "rule"
-	}
-
 	// 选择器（global/rule 模式下作为默认出站）。
-	if len(nodeTags) > 0 && mode != "direct" {
+	hasProxyGroup := len(nodeTags) > 0 && mode != "direct"
+	if hasProxyGroup {
 		defaultTag := nodeTags[0]
 		if settings.Selected != "" {
 			for _, p := range profiles {
@@ -236,6 +224,58 @@ func buildConfig(settings Settings, profiles []Profile, logPath string) ([]byte,
 			Default:   defaultTag,
 		}
 		cfg.Outbounds = append([]sbOutbound{selector}, cfg.Outbounds...)
+	}
+
+	// 智能分流：规则模式且有节点时启用内置规则集（geosite-cn / geosite-!cn / geoip-cn）。
+	// 规则集文件缺失时回退为仅按直连域名后缀分流，不影响代理启动。
+	rulesetsDir := ""
+	smartRules := settings.SmartRoute && mode == "rule" && len(nodeTags) > 0
+	if smartRules {
+		if dir, err := EnsureRuleSets(dataDir); err == nil {
+			rulesetsDir = dir
+		} else {
+			smartRules = false
+		}
+	}
+
+	// DNS：国内域名走本地 DNS，其余域名走 DoH。
+	// 远程 DoH 经代理出站（detour: proxy）访问 1.1.1.1，避免国内网络直接阻断 DoH，也避免拿到被污染的 IP。
+	remoteDNS := sbDNSServer{
+		Type: "https", Tag: "dns-remote",
+		Server: "1.1.1.1", ServerPort: 443, Path: "/dns-query",
+		TLS: &sbOutTLS{Enabled: true, ServerName: "cloudflare-dns.com"},
+	}
+	useRemoteDNS := hasProxyGroup
+	if hasProxyGroup {
+		remoteDNS.Detour = groupMain
+	}
+	cfg.DNS = sbDNS{
+		Servers: []sbDNSServer{
+			{Type: "local", Tag: "dns-local"},
+			remoteDNS,
+		},
+		Final: "dns-remote",
+	}
+	if smartRules {
+		// 国内域名规则集走本地 DNS，保证国内 CDN 解析到就近节点。
+		cfg.DNS.Rules = append(cfg.DNS.Rules, sbDNSRule{
+			RuleSet: []string{ruleSetGeositeCN},
+			Server:  "dns-local",
+		})
+	}
+	if len(settings.DirectDomains) > 0 {
+		cfg.DNS.Rules = append(cfg.DNS.Rules, sbDNSRule{
+			DomainSuffix: append([]string{}, settings.DirectDomains...),
+			Server:       "dns-local",
+		})
+	}
+	if !useRemoteDNS {
+		cfg.DNS.Final = "dns-local"
+	}
+
+	// 入口：混合代理（HTTP + SOCKS5 同端口）。
+	cfg.Inbounds = []sbInbound{
+		{Type: "mixed", Tag: "mixed-in", Listen: la.host, ListenPort: la.port},
 	}
 
 	// 路由。
@@ -256,6 +296,22 @@ func buildConfig(settings Settings, profiles []Profile, logPath string) ([]byte,
 		}
 	}
 
+	// 规则集定义：内嵌副本作为 initial_path，远程更新经代理节点下载并缓存到 cache.db。
+	if smartRules {
+		cfg.Route.RuleSet = make([]sbRuleSet, 0, len(builtinRuleSetSpecs))
+		for _, spec := range builtinRuleSetSpecs {
+			cfg.Route.RuleSet = append(cfg.Route.RuleSet, sbRuleSet{
+				Type:           "remote",
+				Tag:            spec.Tag,
+				Format:         "binary",
+				URL:            spec.URL,
+				InitialPath:    filepath.Join(rulesetsDir, spec.File),
+				UpdateInterval: ruleSetUpdateInterval,
+				HTTPClient:     &sbHTTPClient{Detour: groupMain},
+			})
+		}
+	}
+
 	// 通用规则：嗅探协议 + DNS 劫持（先嗅探，才能识别出 DNS 协议）。
 	cfg.Route.Rules = append(cfg.Route.Rules,
 		sbRouteRule{Action: "sniff"},
@@ -266,11 +322,34 @@ func buildConfig(settings Settings, profiles []Profile, logPath string) ([]byte,
 		cfg.Route.Rules = append(cfg.Route.Rules, sbRouteRule{
 			Action: "route", Outbound: "direct", IPIsPrivate: true,
 		})
-		// 国内域名直连。
+		if smartRules {
+			// 国内域名直连（规则集覆盖 .cn 及大量使用 .com 等域名的国内站点）。
+			cfg.Route.Rules = append(cfg.Route.Rules, sbRouteRule{
+				Action: "route", Outbound: "direct",
+				RuleSet: []string{ruleSetGeositeCN},
+			})
+		}
+		// 直连域名后缀（内置 + 自定义）。
 		if len(settings.DirectDomains) > 0 {
 			cfg.Route.Rules = append(cfg.Route.Rules, sbRouteRule{
 				Action: "route", Outbound: "direct",
 				DomainSuffix: append([]string{}, settings.DirectDomains...),
+			})
+		}
+		if smartRules {
+			// 已知国外域名强制走代理，避免因解析到国内 CDN IP 而被误判为国内站点直连。
+			cfg.Route.Rules = append(cfg.Route.Rules, sbRouteRule{
+				Action: "route", Outbound: groupMain,
+				RuleSet: []string{ruleSetGeositeNotCN},
+			})
+			// 其余域名用本地 DNS 解析出 IP，供国内 IP 规则判断（不依赖代理，避免解析延迟与循环）。
+			cfg.Route.Rules = append(cfg.Route.Rules, sbRouteRule{
+				Action: "resolve", Server: "dns-local",
+			})
+			// 国内 IP 直连（兜底未收录的国内站点与直接 IP 访问）。
+			cfg.Route.Rules = append(cfg.Route.Rules, sbRouteRule{
+				Action: "route", Outbound: "direct",
+				RuleSet: []string{ruleSetGeoIPCN},
 			})
 		}
 	}
@@ -474,14 +553,14 @@ func ValidateListen(addr string) (string, error) {
 	return fmt.Sprintf("%s:%d", la.host, la.port), nil
 }
 
-// BuildRawConfig 生成 sing-box 配置 JSON。
-func BuildRawConfig(settings Settings, profiles []Profile, logPath string) ([]byte, error) {
-	return buildConfig(settings, profiles, logPath)
+// BuildRawConfig 生成 sing-box 配置 JSON。dataDir 用于存放内置分流规则集。
+func BuildRawConfig(settings Settings, profiles []Profile, logPath string, dataDir string) ([]byte, error) {
+	return buildConfig(settings, profiles, logPath, dataDir)
 }
 
 // DumpConfig 返回脱敏后的配置文本，供 `config` 命令查看。
-func DumpConfig(settings Settings, profiles []Profile) string {
-	raw, err := buildConfig(settings, profiles, "")
+func DumpConfig(settings Settings, profiles []Profile, dataDir string) string {
+	raw, err := buildConfig(settings, profiles, "", dataDir)
 	if err != nil {
 		return fmt.Sprintf("generate config failed: %v\n", err)
 	}

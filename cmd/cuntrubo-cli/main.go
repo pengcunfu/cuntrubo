@@ -44,6 +44,7 @@ func usage() {
   cuntrubo-cli mode [rule|global|direct] 查看/切换路由模式
   cuntrubo-cli listen [addr]           查看/设置混合代理监听地址
   cuntrubo-cli direct [add|remove|reset] 查看/维护直连域名
+  cuntrubo-cli smart [on|off]          查看/开关智能分流（国内域名/IP 规则集直连）
   cuntrubo-cli gitproxy [on|off]       查看/开关 Git 全局代理（git config --global http.proxy）
   cuntrubo-cli config                  打印生成的 sing-box 配置（脱敏）
   cuntrubo-cli test                    本地自测：配置校验 + 端口监听检查
@@ -103,6 +104,8 @@ func main() {
 		cmdListen(store, rest)
 	case "direct":
 		cmdDirect(store, rest)
+	case "smart", "smartroute":
+		cmdSmart(store, rest)
 	case "gitproxy", "git-proxy":
 		cmdGitProxy(store, rest)
 	case "config":
@@ -898,6 +901,28 @@ func cmdDirect(store *engine.Store, args []string) {
 	}
 }
 
+func cmdSmart(store *engine.Store, args []string) {
+	if len(args) == 0 {
+		state := "关闭"
+		if store.Settings().SmartRoute {
+			state = "开启"
+		}
+		fmt.Printf("智能分流: %s（国内域名/IP 规则集直连，国外域名走代理，仅规则模式生效）\n", state)
+		return
+	}
+	on := args[0] == "on" || args[0] == "true" || args[0] == "1" || args[0] == "enable"
+	store.UpdateSettings(func(s *engine.Settings) { s.SmartRoute = on })
+	if on {
+		fmt.Println("智能分流已开启")
+	} else {
+		fmt.Println("智能分流已关闭")
+	}
+	if isRunning(store) {
+		restartDaemon(store)
+		fmt.Println("已重启运行中的代理")
+	}
+}
+
 func cmdGitProxy(store *engine.Store, args []string) {
 	if len(args) == 0 {
 		s := store.Settings()
@@ -937,7 +962,7 @@ func cmdGitProxy(store *engine.Store, args []string) {
 }
 
 func cmdConfig(store *engine.Store) {
-	fmt.Print(engine.DumpConfig(store.Settings(), store.Profiles()))
+	fmt.Print(engine.DumpConfig(store.Settings(), store.Profiles(), store.Dir()))
 }
 
 func cmdTest(store *engine.Store) {
@@ -948,7 +973,7 @@ func cmdTest(store *engine.Store) {
 		os.Exit(1)
 	}
 	fmt.Printf("监听地址: %s 有效\n", s.ListenAddr)
-	raw, err := engine.BuildRawConfig(store.Settings(), store.Profiles(), "")
+	raw, err := engine.BuildRawConfig(store.Settings(), store.Profiles(), "", store.Dir())
 	if err != nil {
 		fmt.Printf("配置生成: 失败 — %v\n", err)
 		os.Exit(1)

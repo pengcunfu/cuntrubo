@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "flag-icons": "^7.8.0",
     "remixicon": "^4.9.1",
     "vue": "^3.5.0"
   },

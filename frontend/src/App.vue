@@ -462,7 +462,7 @@ function syncRulesForm() {
   rulesDirectText.value = (settings.value.direct_domains || []).join('\n')
 }
 const routeModes = [
-  { key: 'rule', label: '规则', desc: '规则模式：国内域名与私有地址直连，其余流量走当前节点' },
+  { key: 'rule', label: '规则', desc: '规则模式：国内站点与私有地址直连，国外站点走当前节点' },
   { key: 'global', label: '全局', desc: '全局模式：除私有地址外全部流量走当前节点' },
   { key: 'direct', label: '直连', desc: '直连模式：全部流量直连，不使用节点' },
 ]
@@ -501,6 +501,19 @@ async function resetDirectDomains() {
   } finally {
     rulesSaving.value = false
   }
+  syncRulesForm()
+}
+async function toggleSmartRoute(enabled) {
+  rulesSaving.value = true
+  try {
+    await api.SetSmartRoute(enabled)
+    notify(enabled ? '已开启智能分流' : '已关闭智能分流')
+  } catch (e) {
+    notify(String(e), 'error')
+  } finally {
+    rulesSaving.value = false
+  }
+  await refresh()
   syncRulesForm()
 }
 function switchTab(key) {
@@ -725,22 +738,22 @@ const REGION_KEYWORDS = [
 ].sort((a, b) => b[0].length - a[0].length)
 const INFO_RE = /剩余|流量|到期|过期|官网|网址|套餐|重置|客服|公告|频道|群组|订阅|telegram|t\.me/i
 
-function flagOf(code) {
-  if (!/^[A-Z]{2}$/.test(code)) return ''
-  return String.fromCodePoint(...[...code].map(c => 0x1F1E6 + c.charCodeAt(0) - 65))
+function flagClass(code) {
+  if (!code || !/^[A-Z]{2}$/.test(code)) return ''
+  return 'fi fi-' + code.toLowerCase()
 }
 function regionOf(p) {
   const name = p.name || ''
-  if (INFO_RE.test(name)) return { key: 'info', label: '信息', flag: 'ℹ️', order: 2 }
+  if (INFO_RE.test(name)) return { key: 'info', label: '信息', code: '', order: 2 }
   const m = name.match(/[\u{1F1E6}-\u{1F1FF}]{2}/u)
   if (m) {
     const code = [...m[0]].map(c => String.fromCharCode(c.codePointAt(0) - 0x1F1E6 + 65)).join('')
-    return { key: code, label: REGION_ZH[code] || code, flag: flagOf(code), order: 0 }
+    return { key: code, label: REGION_ZH[code] || code, code, order: 0 }
   }
   for (const [kw, code] of REGION_KEYWORDS) {
-    if (name.includes(kw)) return { key: code, label: REGION_ZH[code] || code, flag: flagOf(code), order: 0 }
+    if (name.includes(kw)) return { key: code, label: REGION_ZH[code] || code, code, order: 0 }
   }
-  return { key: 'other', label: '其他', flag: '🌐', order: 1 }
+  return { key: 'other', label: '其他', code: '', order: 1 }
 }
 function lineOf(p) {
   const n = (p.name || '').toUpperCase()
@@ -765,10 +778,13 @@ function shortName(p) {
   n = n.replace(/^[\s|｜\-–—:：·]+/, '')
   return n || p.name
 }
+function cardShort(p) {
+  const r = regionOf(p)
+  const n = shortName(p)
+  return r.code && n === r.label ? '' : n
+}
 
 const groupBy = ref(loadGroupBy())
-const filterRegion = ref('all')
-const filterProtocol = ref('all')
 const searchQuery = ref('')
 const collapsedGroups = ref({})
 
@@ -786,8 +802,6 @@ function setGroupBy(e) {
 }
 function resetFilters() {
   searchQuery.value = ''
-  filterRegion.value = 'all'
-  filterProtocol.value = 'all'
 }
 function toggleGroup(key) {
   collapsedGroups.value = { ...collapsedGroups.value, [key]: !collapsedGroups.value[key] }
@@ -812,34 +826,16 @@ const visibleProfiles = computed(() => {
       (p.server || '').toLowerCase().includes(q) ||
       providerOf(p).toLowerCase().includes(q))
   }
-  if (filterProtocol.value !== 'all') arr = arr.filter(p => p.type === filterProtocol.value)
-  if (filterRegion.value !== 'all') arr = arr.filter(p => regionOf(p).key === filterRegion.value)
   return arr
-})
-
-const regionStats = computed(() => {
-  const m = new Map()
-  for (const p of profiles.value) {
-    const r = regionOf(p)
-    let e = m.get(r.key)
-    if (!e) { e = { ...r, count: 0 }; m.set(r.key, e) }
-    e.count++
-  }
-  return [...m.values()].sort((a, b) => (a.order - b.order) || (b.count - a.count) || a.label.localeCompare(b.label))
-})
-const protocolStats = computed(() => {
-  const m = new Map()
-  for (const p of profiles.value) m.set(p.type, (m.get(p.type) || 0) + 1)
-  return [...m].map(([type, count]) => ({ type, label: kindLabel(type), count })).sort((a, b) => b.count - a.count)
 })
 
 const groups = computed(() => {
   if (groupBy.value === 'none') return []
   const map = new Map()
   for (const p of visibleProfiles.value) {
-    let key, label, flag = '', order = 0
+    let key, label, code = '', order = 0
     if (groupBy.value === 'region') {
-      const r = regionOf(p); key = r.key; label = r.label; flag = r.flag; order = r.order
+      const r = regionOf(p); key = r.key; label = r.label; code = r.code; order = r.order
     } else if (groupBy.value === 'protocol') {
       key = p.type; label = kindLabel(p.type)
     } else if (groupBy.value === 'provider') {
@@ -848,7 +844,7 @@ const groups = computed(() => {
       key = lineOf(p) || '其他'; label = key; order = key === '其他' ? 1 : 0
     }
     let g = map.get(key)
-    if (!g) { g = { key, label, flag, order, items: [] }; map.set(key, g) }
+    if (!g) { g = { key, label, code, order, items: [] }; map.set(key, g) }
     g.items.push(p)
   }
   const arr = [...map.values()]
@@ -900,9 +896,6 @@ function isInvalid(p) {
           <input type="checkbox" class="switch" :checked="settings.git_proxy" @change="toggleGitProxy">
         </label>
         <div class="side-row">
-          <button v-if="running" class="side-conn" :class="{ active: tab === 'conns' }" @click="switchTab('conns')" title="查看连接详情">
-            <i class="ri-link"></i>连接 {{ status.traffic?.connections || 0 }} <span class="chev">›</span>
-          </button>
           <button class="side-theme" :title="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'" @click="toggleTheme">
             <i :class="theme === 'dark' ? 'ri-sun-line' : 'ri-moon-line'"></i>
           </button>
@@ -988,27 +981,6 @@ function isInvalid(p) {
           </div>
 
           <div class="nodes-body">
-          <aside v-if="regionStats.length > 1 || protocolStats.length > 1" class="filter-col">
-            <div v-if="regionStats.length > 1" class="fchips">
-              <div class="fchips-title">地域</div>
-              <button class="fchip" :class="{ active: filterRegion === 'all' }" @click="filterRegion = 'all'">
-                全部 <i>{{ profiles.length }}</i>
-              </button>
-              <button v-for="r in regionStats" :key="r.key" class="fchip"
-                      :class="{ active: filterRegion === r.key }" @click="filterRegion = r.key">
-                <span v-if="r.flag" class="fchip-flag">{{ r.flag }}</span>{{ r.label }} <i>{{ r.count }}</i>
-              </button>
-            </div>
-            <div v-if="protocolStats.length > 1" class="fchips proto">
-              <div class="fchips-title">协议</div>
-              <button class="fchip" :class="{ active: filterProtocol === 'all' }" @click="filterProtocol = 'all'">全部协议</button>
-              <button v-for="p in protocolStats" :key="p.type" class="fchip"
-                      :class="{ active: filterProtocol === p.type }" @click="filterProtocol = p.type">
-                {{ p.label }} <i>{{ p.count }}</i>
-              </button>
-            </div>
-          </aside>
-
           <div class="nodes-main">
           <div v-if="testing" class="progress-bar">
             <div class="progress-fill" :style="{ width: testProgressWidth + '%' }"></div>
@@ -1034,7 +1006,9 @@ function isInvalid(p) {
               <section v-for="g in groups" :key="g.key" class="group">
                 <div class="group-head" @click="toggleGroup(g.key)">
                   <span class="group-chev" :class="{ open: !collapsedGroups[g.key] }">▸</span>
-                  <span v-if="g.flag" class="group-flag">{{ g.flag }}</span>
+                  <span v-if="g.code" class="group-flag" :class="flagClass(g.code)"></span>
+                  <i v-else-if="g.key === 'other'" class="ri-global-line group-flag"></i>
+                  <i v-else-if="g.key === 'info'" class="ri-information-line group-flag"></i>
                   <span class="group-name">{{ g.label }}</span>
                   <span class="group-count">{{ g.items.length }}</span>
                   <span v-if="g.best" class="group-best" :class="delayClassByMs(g.best.delay_ms)">
@@ -1047,11 +1021,16 @@ function isInvalid(p) {
                        :title="vp.name" @click="selectNode(vp)">
                     <span class="node-radio"><span v-if="vp.id === selectedId"></span></span>
                     <div class="g-main">
-                      <div class="g-name">{{ shortName(vp) }}</div>
+                      <div class="g-name">
+                        <template v-if="regionOf(vp).code">
+                          <span class="g-flag" :class="flagClass(regionOf(vp).code)"></span>
+                          <span class="g-region">{{ regionOf(vp).label }}</span>
+                        </template>
+                        <span class="g-name-text">{{ cardShort(vp) }}</span>
+                      </div>
                       <div class="g-meta">
                         <span class="g-kind" :style="{ color: kindColor(vp.type) }">{{ kindLabel(vp.type) }}</span>
                         <span v-if="groupBy !== 'line' && lineOf(vp)" class="meta-tag">{{ lineOf(vp) }}</span>
-                        <span v-if="groupBy !== 'region' && regionOf(vp).order === 0" class="meta-tag">{{ regionOf(vp).label }}</span>
                         <span v-if="vp.public_key" class="meta-tag">Reality</span>
                         <span v-else-if="vp.tls" class="meta-tag">TLS</span>
                         <span v-if="vp.network && vp.network !== 'tcp'" class="meta-tag">{{ vp.network }}</span>
@@ -1086,6 +1065,9 @@ function isInvalid(p) {
                     <span class="speed-val" :class="speedClass(vp)" title="下行速度">{{ speedText(vp) || '—' }}</span>
                   </div>
                   <div class="node-meta">
+                    <span v-if="regionOf(vp).code" class="meta-tag region-tag" :title="regionOf(vp).label">
+                      <span :class="flagClass(regionOf(vp).code)"></span>{{ regionOf(vp).label }}
+                    </span>
                     {{ vp.server }}:{{ vp.port }}
                     <span v-if="vp.tls || vp.public_key" class="meta-tag">TLS</span>
                     <span v-if="vp.public_key" class="meta-tag">Reality</span>
@@ -1322,9 +1304,21 @@ anytls://密码@host:443?…"></textarea>
           </div>
 
           <div class="card">
+            <div class="card-title">智能分流</div>
+            <label class="check">
+              <input type="checkbox" :checked="!!settings.smart_route" :disabled="rulesSaving"
+                     @change="toggleSmartRoute($event.target.checked)">
+              启用内置国内域名/IP 规则集（国内站点直连、国外站点走代理）
+            </label>
+            <div class="hint" style="margin-top:8px">
+              规则模式下按 geosite-cn（国内域名）、geosite-geolocation-!cn（国外域名）、geoip-cn（国内 IP）三个规则集分流，规则集随程序内置并自动更新。关闭后仅按下方直连域名后缀分流。仅规则模式生效。
+            </div>
+          </div>
+
+          <div class="card">
             <div class="card-title">直连域名（每行一个后缀）</div>
             <textarea v-model="rulesDirectText" rows="12" spellcheck="false"></textarea>
-            <div class="hint" style="margin-top:8px">规则模式下匹配这些域名后缀的流量直连；IP 为私有地址的连接也会直连。仅规则模式生效。</div>
+            <div class="hint" style="margin-top:8px">在智能分流基础上追加直连的域名后缀（如 example.com）；匹配这些后缀的流量直连，IP 为私有地址的连接也会直连。仅规则模式生效。</div>
             <div class="row gap" style="margin-top:12px">
               <button class="primary" :disabled="rulesSaving" @click="saveDirectDomains">保存规则</button>
               <button class="ghost" :disabled="rulesSaving" @click="resetDirectDomains">恢复默认</button>
@@ -1412,17 +1406,11 @@ anytls://密码@host:443?…"></textarea>
     <footer class="statusbar">
       <button class="sb-btn sb-ver" @click="switchTab('about')" title="关于 cuntrubo">v{{ state.version }}</button>
       <span class="sb-sep"></span>
-      <span class="sb-status" :class="{ on: running }">
-        <span class="dot"></span>{{ running ? '运行中' : '已停止' }}
-      </span>
       <span v-if="running" class="sb-rates">
         <span>↑ {{ fmtRate(status.traffic?.up_rate) }}</span>
         <span>↓ {{ fmtRate(status.traffic?.down_rate) }}</span>
       </span>
       <span class="sb-spacer"></span>
-      <span class="sb-kv"><i>混合代理</i><b>{{ settings.listen_addr }}</b></span>
-      <span class="sb-kv"><i>当前节点</i><b>{{ status.selected_name || '自动' }}</b></span>
-      <span class="sb-kv"><i>模式</i><b>{{ status.mode }}</b></span>
       <span class="sb-kv"><i>累计流量</i><b>↑{{ fmtBytes(status.traffic?.up_total) }} ↓{{ fmtBytes(status.traffic?.down_total) }}</b></span>
     </footer>
 
@@ -1625,13 +1613,6 @@ anytls://密码@host:443?…"></textarea>
 .sb-btn.primary:hover { background: var(--accent-2); border-color: var(--accent-2); color: #fff; }
 .sb-ver { font-variant-numeric: tabular-nums; }
 .sb-sep { width: 1px; height: 14px; background: var(--border); flex-shrink: 0; }
-.sb-status {
-  display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
-  height: 22px; padding: 0 9px; border-radius: 11px;
-  background: var(--bg-3); border: 1px solid var(--border);
-}
-.sb-status .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-.sb-status.on { color: var(--green); border-color: var(--green-soft-border); background: var(--green-soft-bg); }
 .sb-rates { display: inline-flex; gap: 10px; flex-shrink: 0; color: var(--text); font-variant-numeric: tabular-nums; }
 .sb-spacer { flex: 1; min-width: 8px; }
 .sb-kv { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
@@ -1652,14 +1633,6 @@ anytls://密码@host:443?…"></textarea>
 .side-git .switch::after { width: 12px; height: 12px; }
 .side-git .switch:checked::after { transform: translateX(14px); }
 .side-row { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
-.side-conn {
-  flex: 1; min-width: 0; height: 28px; padding: 0 8px;
-  display: inline-flex; align-items: center; gap: 4px;
-  border-radius: 7px; font-size: 12px; white-space: nowrap;
-}
-.side-conn i { font-size: 13px; }
-.side-conn.active { color: var(--accent); border-color: var(--accent-border-soft); background: var(--accent-soft); }
-.side-conn .chev { font-size: 14px; line-height: 1; color: var(--text-2); }
 .side-theme {
   width: 28px; height: 28px; padding: 0; flex-shrink: 0;
   display: inline-flex; align-items: center; justify-content: center;
@@ -1794,6 +1767,11 @@ button.toggle.on { color: var(--accent); border-color: var(--accent-border-soft)
 .node-meta { color: var(--text-2); font-size: 12px; margin-top: 2px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .meta-tag { font-size: 10px; padding: 0 5px; border-radius: 3px; background: var(--bg-3); border: 1px solid var(--border); color: var(--text-2); }
 .meta-tag.src { color: var(--yellow); border-color: var(--yellow-border); }
+.meta-tag.region-tag {
+  display: inline-flex; align-items: center; gap: 3px;
+  color: var(--text-2); font-weight: 500;
+}
+.meta-tag.region-tag .fi { font-size: 11px; border-radius: 1px; flex-shrink: 0; }
 .delay { min-width: 62px; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; }
 .delay.good { color: var(--green); }
 .delay.mid { color: var(--yellow); }
@@ -1805,28 +1783,7 @@ button.toggle.on { color: var(--accent); border-color: var(--accent-border-soft)
 .tool-select.narrow { width: 124px; }
 .search-input { width: 170px; padding: 4px 9px; font-size: 12px; border-radius: 5px; }
 .nodes-body { flex: 1; min-height: 0; display: flex; gap: 12px; }
-.filter-col {
-  width: 156px; flex-shrink: 0;
-  display: flex; flex-direction: column; gap: 10px;
-  overflow-y: auto; padding-right: 8px;
-  border-right: 1px solid var(--border);
-}
 .nodes-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
-.fchips { display: flex; flex-direction: column; gap: 4px; align-items: stretch; }
-.fchips-title { font-size: 11px; color: var(--text-2); padding: 0 3px 2px; }
-.fchips.proto { padding-top: 8px; border-top: 1px dashed var(--border); }
-.fchip {
-  display: flex; align-items: center; gap: 4px;
-  padding: 4px 9px; font-size: 12px; line-height: 1.4; border-radius: 7px;
-  text-align: left; white-space: nowrap;
-  background: var(--bg-2); border: 1px solid var(--border); color: var(--text-2);
-}
-.fchip i { margin-left: auto; }
-.fchip:hover { background: var(--hover-bg); border-color: var(--border-hover); color: var(--text); }
-.fchip i { font-style: normal; font-size: 11px; color: var(--text-2); opacity: .8; font-variant-numeric: tabular-nums; }
-.fchip.active { background: var(--accent-soft); border-color: var(--accent-border-soft); color: var(--accent); font-weight: 600; }
-.fchip.active i { color: var(--accent); }
-.fchip-flag { font-size: 12px; line-height: 1; }
 
 /* 分组视图 */
 .group { display: flex; flex-direction: column; gap: 6px; }
@@ -1841,6 +1798,7 @@ button.toggle.on { color: var(--accent); border-color: var(--accent-border-soft)
 .group-chev { width: 12px; font-size: 11px; color: var(--text-2); transition: transform .15s; display: inline-block; }
 .group-chev.open { transform: rotate(90deg); }
 .group-flag { font-size: 15px; line-height: 1; }
+.group-flag.fi { border-radius: 2px; }
 .group-name { font-size: 13px; font-weight: 600; }
 .group-count {
   font-size: 11px; padding: 0 6px; border-radius: 9px; line-height: 1.6;
@@ -1867,7 +1825,10 @@ button.toggle.on { color: var(--accent); border-color: var(--accent-border-soft)
 .g-node .node-radio { width: 15px; height: 15px; border-width: 1.5px; }
 .g-node .node-radio span { width: 7px; height: 7px; }
 .g-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.g-name { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
+.g-name { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 13px; font-weight: 500; line-height: 1.3; white-space: nowrap; }
+.g-flag { font-size: 12px; border-radius: 1px; flex-shrink: 0; }
+.g-region { color: var(--text-2); flex-shrink: 0; }
+.g-name-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .g-meta { display: flex; align-items: center; gap: 4px; overflow: hidden; white-space: nowrap; }
 .g-kind { font-size: 10px; font-weight: 600; flex-shrink: 0; }
 .g-meta .meta-tag { flex-shrink: 0; }

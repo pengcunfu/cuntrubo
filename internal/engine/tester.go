@@ -211,21 +211,99 @@ func (e *Engine) runTestBatch(ids []string, mode string) (map[string]TestResult,
 	delayConc := testConcurrency(settings.DelayTestConcurrency, DefaultDelayTestConcurrency)
 	speedConc := testConcurrency(settings.SpeedTestConcurrency, DefaultSpeedTestConcurrency)
 
-	// 阶段一：高并发延迟测试（delay / all 模式）。通过的节点记下 ID，供 all 模式进入阶段二。
-	var passed []string
+	// 下行测速处理（speed / all 模式共用）：速度结果直接合并进已写入的 TestResult，
+	// 并刷新最佳节点与进度。
+	runSpeedOne := func(id string) {
+		ob, ok := obm.Outbound(nodeTag(id))
+		if !ok {
+			if mode == TestModeSpeed {
+				r.mu.Lock()
+				r.progress.Done++
+				r.progress.SpeedDone++
+				r.progress.Failed++
+				r.progress.Current = id
+				hook, prog := r.onUpdate, r.snapshotLocked()
+				r.mu.Unlock()
+				if hook != nil {
+					hook(prog)
+				}
+			}
+			return
+		}
+		sctx, scancel := context.WithTimeout(ctx, 12*time.Second)
+		bps, serr := speedTestVia(sctx, ob, speedURL, speedTestDuration, speedTestMaxBytes)
+		scancel()
+
+		var res TestResult
+		if serr == nil {
+			res = e.storeSpeedResult(id, bps, time.Now().Unix())
+		} else if stored, ok := e.Results.Get(id); ok {
+			res = stored
+		} else {
+			res = TestResult{ID: id}
+		}
+
+		r.mu.Lock()
+		if serr == nil {
+			r.progress.SpeedOK++
+			if mode == TestModeSpeed {
+				r.progress.OK++
+			}
+			// 更新最佳节点：速度优先，其次延迟
+			if r.best.ID == "" || resBetter(res, r.best) {
+				r.best = res
+				r.progress.BestID = res.ID
+				r.progress.BestDelay = res.DelayMs
+				r.progress.BestSpeed = res.SpeedBps
+			}
+		} else if mode == TestModeSpeed {
+			r.progress.Failed++
+		}
+		r.progress.SpeedDone++
+		if mode == TestModeSpeed {
+			r.progress.Done++
+			r.progress.Results = append(r.progress.Results, res)
+		}
+		r.progress.Current = id
+		hook, prog := r.onUpdate, r.snapshotLocked()
+		r.mu.Unlock()
+		if hook != nil {
+			hook(prog)
+		}
+	}
+
+	// 延迟测试（delay / all 模式）：高并发执行。
+	// all 模式下延迟通过的节点立即投递到下行测速队列，两个阶段流水线重叠，缩短总耗时。
 	if mode == TestModeDelay || mode == TestModeAll {
-		passed = make([]string, 0, len(ids))
-		var passedMu sync.Mutex
+		var jobs chan string
+		var speedWG sync.WaitGroup
+		if mode == TestModeAll {
+			jobs = make(chan string, len(ids))
+			workers := speedConc
+			if workers > len(ids) {
+				workers = len(ids)
+			}
+			if workers < 1 {
+				workers = 1
+			}
+			for range workers {
+				speedWG.Add(1)
+				go func() {
+					defer speedWG.Done()
+					for id := range jobs {
+						if ctx.Err() != nil {
+							continue
+						}
+						runSpeedOne(id)
+					}
+				}()
+			}
+		}
 		runPool(ctx, len(ids), delayConc, func(i int) {
 			id := ids[i]
 			res := e.testDelayOne(ctx, obm, id, testURL)
-			if mode == TestModeDelay {
-				// 仅测延迟时保留历史速度数据
-				if old, ok := e.Results.Get(id); ok && old.SpeedBps > 0 {
-					res.SpeedBps = old.SpeedBps
-				}
-			}
-			e.Results.Set(res)
+			// 延迟结果与存储中的速度数据、平滑延迟合并（仅测延迟时也保留历史速度）
+			res = e.storeDelayResult(res, true)
 
 			r.mu.Lock()
 			if res.OK {
@@ -246,89 +324,34 @@ func (e *Engine) runTestBatch(ids []string, mode string) (map[string]TestResult,
 			if hook != nil {
 				hook(prog)
 			}
-			if res.OK {
-				passedMu.Lock()
-				passed = append(passed, id)
-				passedMu.Unlock()
+			if jobs != nil && res.OK && ctx.Err() == nil {
+				jobs <- id
 			}
 		})
-	}
-
-	// 阶段二：并发测下行速度（speed / all 模式）。
-	// 速度结果直接合并进已写入的 TestResult，并刷新最佳节点与进度。
-	if mode == TestModeSpeed || mode == TestModeAll {
-		speedIDs := ids
-		if mode == TestModeAll {
-			speedIDs = passed
-		}
-		runPool(ctx, len(speedIDs), speedConc, func(i int) {
-			id := speedIDs[i]
-			ob, ok := obm.Outbound(nodeTag(id))
-			if !ok {
-				if mode == TestModeSpeed {
-					r.mu.Lock()
-					r.progress.Done++
-					r.progress.SpeedDone++
-					r.progress.Failed++
-					r.progress.Current = id
-					hook, prog := r.onUpdate, r.snapshotLocked()
-					r.mu.Unlock()
-					if hook != nil {
-						hook(prog)
-					}
-				}
-				return
-			}
-			sctx, scancel := context.WithTimeout(ctx, 12*time.Second)
-			bps, serr := speedTestVia(sctx, ob, speedURL, speedTestDuration, speedTestMaxBytes)
-			scancel()
-
-			res, _ := e.Results.Get(id)
-			res.ID = id
-			if serr == nil {
-				res.SpeedBps = bps
-				e.Results.Set(res)
-			}
-
-			r.mu.Lock()
-			if serr == nil {
-				r.progress.SpeedOK++
-				if mode == TestModeSpeed {
-					r.progress.OK++
-				}
-				// 更新最佳节点：速度优先，其次延迟
-				if r.best.ID == "" || resBetter(res, r.best) {
-					r.best = res
-					r.progress.BestID = res.ID
-					r.progress.BestDelay = res.DelayMs
-					r.progress.BestSpeed = res.SpeedBps
-				}
-			} else if mode == TestModeSpeed {
-				r.progress.Failed++
-			}
-			r.progress.SpeedDone++
-			if mode == TestModeSpeed {
-				r.progress.Done++
-				r.progress.Results = append(r.progress.Results, res)
-			}
-			r.progress.Current = id
-			hook, prog := r.onUpdate, r.snapshotLocked()
-			r.mu.Unlock()
-			if hook != nil {
-				hook(prog)
-			}
-		})
-
-		// all 模式：把阶段二的速度合并进阶段一的结果列表
-		if mode == TestModeAll {
+		if jobs != nil {
+			close(jobs)
+			speedWG.Wait()
+			// all 模式：把下行速度合并进延迟阶段的结果列表
 			r.mu.Lock()
 			for i := range r.progress.Results {
 				if latest, ok := e.Results.Get(r.progress.Results[i].ID); ok {
 					r.progress.Results[i].SpeedBps = latest.SpeedBps
+					r.progress.Results[i].SpeedTestedAt = latest.SpeedTestedAt
+					r.progress.Results[i].SpeedEWMA = latest.SpeedEWMA
 				}
 			}
 			r.mu.Unlock()
 		}
+	}
+
+	// 仅测下行速度（speed 模式）
+	if mode == TestModeSpeed {
+		runPool(ctx, len(ids), speedConc, func(i int) {
+			if ctx.Err() != nil {
+				return
+			}
+			runSpeedOne(ids[i])
+		})
 	}
 
 	r.mu.Lock()
@@ -352,6 +375,11 @@ func (e *Engine) runTestBatch(ids []string, mode string) (map[string]TestResult,
 
 // testDelayOne 只做延迟测试（不碰 Results 存储）。
 func (e *Engine) testDelayOne(ctx context.Context, obm adapter.OutboundManager, id, testURL string) TestResult {
+	return e.testDelayOneTimeout(ctx, obm, id, testURL, 5*time.Second)
+}
+
+// testDelayOneTimeout 带自定义超时的单节点延迟测试（不碰 Results 存储）。
+func (e *Engine) testDelayOneTimeout(ctx context.Context, obm adapter.OutboundManager, id, testURL string, timeout time.Duration) TestResult {
 	res := TestResult{ID: id, TestedAt: time.Now().Unix()}
 	if ctx.Err() != nil {
 		res.Err = "已取消"
@@ -362,14 +390,16 @@ func (e *Engine) testDelayOne(ctx context.Context, obm adapter.OutboundManager, 
 		res.Err = "节点未加载"
 		return res
 	}
-	tctx, tcancel := context.WithTimeout(ctx, 5*time.Second)
+	tctx, tcancel := context.WithTimeout(ctx, timeout)
 	d, err := urltest.URLTest(tctx, testURL, ob)
 	tcancel()
 	if err != nil {
 		res.Err = shortErr(err)
-	} else if d == 0 {
-		res.Err = "测试超时"
 	} else {
+		if d == 0 {
+			// URLTest 成功但耗时不足 1ms（本地/极快链路）时返回 0，按 1ms 处理
+			d = 1
+		}
 		res.DelayMs = int(d)
 		res.OK = true
 	}
@@ -393,13 +423,7 @@ func (e *Engine) DelayTestResult(id string, keepSpeed bool) TestResult {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	res := e.testDelayOne(ctx, obm, id, testURL)
-	if keepSpeed {
-		if old, ok := e.Results.Get(id); ok && old.SpeedBps > 0 {
-			res.SpeedBps = old.SpeedBps
-		}
-	}
-	e.Results.Set(res)
-	return res
+	return e.storeDelayResult(res, keepSpeed)
 }
 
 // resBetter 判断 a 是否优于 b。
@@ -452,12 +476,8 @@ func (e *Engine) TestDelays(ids []string) (map[string]TestResult, error) {
 	ctx := context.Background()
 	runPool(ctx, len(ids), conc, func(i int) {
 		res := e.testDelayOne(ctx, obm, ids[i], testURL)
-		// 保留历史速度
-		if old, ok := e.Results.Get(ids[i]); ok && old.SpeedBps > 0 {
-			res.SpeedBps = old.SpeedBps
-		}
-		e.Results.Set(res)
-		results[i] = res
+		// 合并历史速度与平滑延迟
+		results[i] = e.storeDelayResult(res, true)
 	})
 	_ = e.Results.Save()
 
