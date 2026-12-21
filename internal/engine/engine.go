@@ -167,25 +167,34 @@ func (e *Engine) Running() bool {
 // Start 按当前配置启动 sing-box。
 func (e *Engine) Start() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.startLocked()
+	changed, err := e.startLocked()
+	var st Status
+	if changed {
+		st = e.statusLocked()
+	}
+	e.mu.Unlock()
+	if changed {
+		e.emitStateSnapshot(st)
+	}
+	return err
 }
 
-func (e *Engine) startLocked() error {
+// startLocked 在持有 e.mu 时启动引擎，返回是否真正发生了状态变化。
+func (e *Engine) startLocked() (changed bool, err error) {
 	if e.instance != nil {
-		return nil
+		return false, nil
 	}
 	settings := e.Store.Settings()
 	profiles := e.Store.Profiles()
 
 	raw, err := buildConfig(settings, profiles, e.LogOutput)
 	if err != nil {
-		return err
+		return false, err
 	}
 	ctx := include.Context(context.Background())
 	options, err := sjson.UnmarshalExtendedContext[option.Options](ctx, raw)
 	if err != nil {
-		return fmt.Errorf("解析配置失败: %w", err)
+		return false, fmt.Errorf("解析配置失败: %w", err)
 	}
 	if options.Experimental == nil {
 		options.Experimental = &option.ExperimentalOptions{}
@@ -203,12 +212,12 @@ func (e *Engine) startLocked() error {
 	})
 	if err != nil {
 		cancel()
-		return fmt.Errorf("创建引擎失败: %w", err)
+		return false, fmt.Errorf("创建引擎失败: %w", err)
 	}
 	if err = instance.Start(); err != nil {
 		cancel()
 		_ = instance.Close()
-		return fmt.Errorf("启动引擎失败: %w", err)
+		return false, fmt.Errorf("启动引擎失败: %w", err)
 	}
 
 	e.instance = instance
@@ -243,20 +252,28 @@ func (e *Engine) startLocked() error {
 	e.delayStop = make(chan struct{})
 	go e.watchAutoDelay(e.delayStop)
 
-	e.emitStateLocked()
-	return nil
+	return true, nil
 }
 
 // Stop 停止引擎。
 func (e *Engine) Stop() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.stopLocked()
+	changed, err := e.stopLocked()
+	var st Status
+	if changed {
+		st = e.statusLocked()
+	}
+	e.mu.Unlock()
+	if changed {
+		e.emitStateSnapshot(st)
+	}
+	return err
 }
 
-func (e *Engine) stopLocked() error {
+// stopLocked 在持有 e.mu 时停止引擎，返回是否真正发生了状态变化。
+func (e *Engine) stopLocked() (changed bool, err error) {
 	if e.instance == nil {
-		return nil
+		return false, nil
 	}
 	close(e.watchStop)
 	if e.autoStop != nil {
@@ -275,22 +292,29 @@ func (e *Engine) stopLocked() error {
 	e.outbounds = nil
 	e.trafficMgr = nil
 	cancel()
-	err := instance.Close()
-	e.emitStateLocked()
-	return err
+	err = instance.Close()
+	return true, err
 }
 
 // Reload 重启引擎以应用配置变更。
 func (e *Engine) Reload() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	wasRunning := e.instance != nil
 	if wasRunning {
-		if err := e.stopLocked(); err != nil {
+		if _, err := e.stopLocked(); err != nil {
 			// 继续尝试启动
 		}
 	}
-	return e.startLocked()
+	changed, err := e.startLocked()
+	var st Status
+	if changed || wasRunning {
+		st = e.statusLocked()
+	}
+	e.mu.Unlock()
+	if changed || wasRunning {
+		e.emitStateSnapshot(st)
+	}
+	return err
 }
 
 // SelectNode 切换当前节点。运行中热切换，不重启。
@@ -479,11 +503,12 @@ func (e *Engine) emitState() {
 	e.OnState(st)
 }
 
-func (e *Engine) emitStateLocked() {
+// emitStateSnapshot 在锁外触发 OnState 回调，避免回调重入查询引擎状态时死锁。
+func (e *Engine) emitStateSnapshot(st Status) {
 	if e.OnState == nil {
 		return
 	}
-	e.OnState(e.statusLocked())
+	e.OnState(st)
 }
 
 // watchTraffic 每秒采样一次流量。

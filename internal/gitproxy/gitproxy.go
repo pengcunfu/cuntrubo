@@ -107,6 +107,7 @@ func isExitCode(err error, code int) bool {
 // output 运行 git 命令并返回标准输出；失败时把 stderr 拼进错误信息。
 func output(args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
+	prepareCmd(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
