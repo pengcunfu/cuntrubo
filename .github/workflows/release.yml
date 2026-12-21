@@ -223,6 +223,8 @@ jobs:
           set -euo pipefail
           VER=$(tr -d ' \r\n' < VERSION)
           TAG="v${VER}"
+          # GITHUB_ENV 只对后续 step 生效，当前 step 里同时 export 给 Python 使用
+          export VER TAG
           echo "VER=$VER" >> "$GITHUB_ENV"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           ls -la dist
