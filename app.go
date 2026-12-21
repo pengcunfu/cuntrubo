@@ -28,6 +28,7 @@ type App struct {
 	tray       *tray.Tray
 	quitOnce   sync.Once
 	silent     bool // 静默启动：启动时不显示主窗口
+	startProxy bool // --start-proxy：启动时立即运行代理（升级后恢复原状态）
 }
 
 // State 是前端需要的完整状态快照。
@@ -98,7 +99,7 @@ func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	// 自动启动代理：上次退出时处于运行状态则直接启动
 	s := a.store.Settings()
-	if s.AutoStart {
+	if s.AutoStart || a.startProxy {
 		if err := a.engine.Start(); err == nil {
 			if s.SystemProxy {
 				_ = a.enableSystemProxy()
@@ -117,11 +118,10 @@ func (a *App) startTray() {
 		return
 	}
 	a.tray = tray.Start(tray.Runner{
-		OnShow:              a.showWindow,
-		OnToggleProxy:       a.trayToggleProxy,
-		OnToggleSystemProxy: a.trayToggleSystemProxy,
-		OnToggleGitProxy:    a.trayToggleGitProxy,
-		OnQuit:              a.Quit,
+		OnShow:           a.showWindow,
+		OnToggleProxy:    a.trayToggleProxy,
+		OnToggleGitProxy: a.trayToggleGitProxy,
+		OnQuit:           a.Quit,
 	})
 	a.updateTray()
 }
@@ -139,7 +139,6 @@ func (a *App) updateTray() {
 		Listen:       s.ListenAddr,
 		UpRate:       st.Traffic.UpRate,
 		DownRate:     st.Traffic.DownRate,
-		SystemProxy:  s.SystemProxy,
 		GitProxy:     s.GitProxy,
 	})
 }
@@ -158,11 +157,6 @@ func (a *App) trayToggleProxy() {
 	} else {
 		_ = a.StartProxy()
 	}
-	a.updateTray()
-}
-
-func (a *App) trayToggleSystemProxy(enabled bool) {
-	_ = a.SetSystemProxy(enabled)
 	a.updateTray()
 }
 
@@ -276,19 +270,6 @@ func (a *App) enableGitProxy() error {
 
 func (a *App) disableGitProxy() error {
 	return gitproxy.Clear()
-}
-
-// SetSystemProxy 开关系统代理（运行中或独立开关均可）。
-func (a *App) SetSystemProxy(enabled bool) error {
-	a.store.UpdateSettings(func(s *engine.Settings) { s.SystemProxy = enabled })
-	var err error
-	if !enabled {
-		err = a.disableSystemProxy()
-	} else if a.engine.Running() {
-		err = a.enableSystemProxy()
-	}
-	a.updateTray()
-	return err
 }
 
 func (a *App) enableSystemProxy() error {
@@ -529,6 +510,14 @@ func (a *App) UpdateSettings(s engine.Settings) error {
 		}
 		if s.GitProxy {
 			_ = a.enableGitProxy()
+		}
+	}
+	// 运行中修改「启动代理时自动设置系统代理」：立即联动当前系统代理状态
+	if oldRunning && old.SystemProxy != s.SystemProxy {
+		if s.SystemProxy {
+			_ = a.enableSystemProxy()
+		} else if a.sysProxyOnSafe() {
+			_ = a.disableSystemProxy()
 		}
 	}
 	a.updateTray()

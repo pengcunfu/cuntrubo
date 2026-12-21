@@ -49,8 +49,6 @@ export function SetMode(arg1:string):Promise<void>;
 
 export function SetSortBy(arg1:string):Promise<void>;
 
-export function SetSystemProxy(arg1:boolean):Promise<void>;
-
 export function SetTheme(arg1:string):Promise<void>;
 
 export function StartProxy():Promise<void>;

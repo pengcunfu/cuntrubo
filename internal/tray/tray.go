@@ -1,7 +1,7 @@
 // Package tray 封装 Windows / Linux 系统托盘图标与菜单。
 //
 // 图标随代理运行状态切换（蓝 = 运行中，灰 = 已停止），
-// 右键菜单提供：状态、当前节点、启动/停止代理、系统代理开关、Git 代理开关、显示主窗口、退出。
+// 右键菜单提供：状态、当前节点、启动/停止代理（随设置联动系统代理）、Git 代理开关、显示主窗口、退出。
 package tray
 
 import (
@@ -18,8 +18,6 @@ type Runner struct {
 	OnShow func()
 	// OnToggleProxy 点击「启动代理 / 停止代理」时触发。
 	OnToggleProxy func()
-	// OnToggleSystemProxy 点击「系统代理」勾选项时触发，参数为目标状态。
-	OnToggleSystemProxy func(enabled bool)
 	// OnToggleGitProxy 点击「Git 代理」勾选项时触发，参数为目标状态。
 	OnToggleGitProxy func(enabled bool)
 	// OnQuit 点击「退出」时触发（调用方完成清理后退出进程）。
@@ -33,7 +31,6 @@ type Status struct {
 	Listen       string
 	UpRate       int64
 	DownRate     int64
-	SystemProxy  bool
 	GitProxy     bool
 }
 
@@ -53,7 +50,6 @@ type Tray struct {
 	mStatus   *systray.MenuItem
 	mNode     *systray.MenuItem
 	mToggle   *systray.MenuItem
-	mSysProxy *systray.MenuItem
 	mGitProxy *systray.MenuItem
 }
 
@@ -85,11 +81,8 @@ func (t *Tray) onReady() {
 	t.mToggle = systray.AddMenuItem("启动代理", "启动 / 停止代理")
 	t.mToggle.Click(func() { t.dispatch(t.r.OnToggleProxy) })
 
-	t.mSysProxy = systray.AddMenuItemCheckbox("系统代理", "开关系统代理", false)
-	t.mSysProxy.Click(func() { t.toggle(true, t.r.OnToggleSystemProxy) })
-
 	t.mGitProxy = systray.AddMenuItemCheckbox("Git 代理", "开关 Git 全局代理", false)
-	t.mGitProxy.Click(func() { t.toggle(false, t.r.OnToggleGitProxy) })
+	t.mGitProxy.Click(func() { t.toggle(t.r.OnToggleGitProxy) })
 
 	systray.AddSeparator()
 	mShow := systray.AddMenuItem("显示主窗口", "显示主窗口")
@@ -159,7 +152,6 @@ func (t *Tray) apply(st Status) {
 			t.mToggle.SetTitle("启动代理")
 		}
 	}
-	setChecked(t.mSysProxy, st.SystemProxy)
 	setChecked(t.mGitProxy, st.GitProxy)
 }
 
@@ -189,13 +181,9 @@ func (t *Tray) dispatch(fn func()) {
 }
 
 // toggle 根据当前记录的状态取反后触发回调；勾选显示由随后的 SetStatus 校正。
-func (t *Tray) toggle(isSystem bool, fn func(bool)) {
+func (t *Tray) toggle(fn func(bool)) {
 	st := t.snapshot()
-	cur := st.GitProxy
-	if isSystem {
-		cur = st.SystemProxy
-	}
-	next := !cur
+	next := !st.GitProxy
 	t.dispatch(func() {
 		if fn != nil {
 			fn(next)

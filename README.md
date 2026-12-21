@@ -130,7 +130,7 @@ sudo journalctl -u cuntrubo -f
 
 ### 功能
 
-- **顶栏**：运行状态、实时上/下行速率、连接数、启动/停止、查看配置
+- **节点页右侧栏**：运行状态、实时上/下行速率、连接数、启动/停止代理
 - **节点页**：节点列表（类型标签、TLS/Reality/传输层标记、订阅来源、延迟与速度）、点击选中即热切换、单节点/全部测速、编辑/删除、手动添加节点（各协议完整表单）、模式下拉（规则/全局/直连）
   - **排序**：默认顺序 / 按速度（快→慢）/ 按延迟（低→高）
   - **隐藏失效节点**：隐藏测速失败的节点（可一键显示全部）
@@ -138,12 +138,13 @@ sudo journalctl -u cuntrubo -f
   - **后台实时延迟刷新**：代理运行期间按间隔（默认 30 秒，可在设置页调整，0 关闭）在后台刷新全部节点的延迟；只做延迟测试，几乎不耗流量；正在全部测速时跳过。
   - **全部测速**：两级并发流水线（延迟并发测试 → 通过的节点再并发测下行速度），带进度条，结果显示在节点行内；并发数可在设置页调整（延迟默认 64、下行默认 16）
 - **订阅 / 导入页**：订阅 URL 导入（自动以域名为来源名）、已导入订阅列表与移除、多条分享链接粘贴导入
-- **设置页**：监听地址、日志级别、延迟/测速 URL、延迟/下行测速并发数、后台实时延迟刷新间隔、自动切换巡检间隔、启动自动设置系统代理、启动自动设置 Git 代理、启动时自动运行、开机自启动、静默启动、隐藏失效节点、自动切换最佳节点、Clash API 开关与地址/密钥、直连域名后缀列表
+- **设置页**：监听地址、日志级别、延迟/测速 URL、延迟/下行测速并发数、后台实时延迟刷新间隔、自动切换巡检间隔、启动代理时自动设置系统代理（默认开启，作为「启动/停止代理」的一键总开关）、启动自动设置 Git 代理、启动时自动运行、开机自启动、静默启动、隐藏失效节点、自动切换最佳节点、Clash API 开关与地址/密钥、直连域名后缀列表
+- **配置页**：查看当前生效的 sing-box 配置（已脱敏），支持刷新与复制
 - **日志页**：实时日志（按级别/关键字过滤、清空）
-- **侧栏**：运行状态卡片（监听地址、当前节点、模式、累计流量）、系统代理开关、Git 代理开关
-- **系统托盘**：托盘图标随代理状态切换（蓝色 = 运行中，灰色 = 已停止）；左键单击显示主窗口，右键菜单含状态/速率、当前节点、启动/停止代理、系统代理开关、Git 代理开关、显示主窗口、退出；关闭窗口默认隐藏到托盘继续运行，仅托盘「退出」会真正停止代理并清理系统代理 / Git 代理
+- **侧栏**：运行状态卡片（监听地址、当前节点、模式、累计流量）、启动/停止代理、Git 代理开关
+- **系统托盘**：托盘图标随代理状态切换（蓝色 = 运行中，灰色 = 已停止）；左键单击显示主窗口，右键菜单含状态/速率、当前节点、启动/停止代理、Git 代理开关、显示主窗口、退出；关闭窗口默认隐藏到托盘继续运行，仅托盘「退出」会真正停止代理并清理系统代理 / Git 代理
 
-系统代理：开启后写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`（`ProxyEnable=1`、`ProxyServer`、`ProxyOverride` 绕过本地地址）并广播刷新；停止代理 / 托盘「退出」时自动清除，避免残留。
+系统代理：默认随「启动代理」自动开启，写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`（`ProxyEnable=1`、`ProxyServer`、`ProxyOverride` 绕过本地地址）并广播刷新；停止代理 / 托盘「退出」时自动清除，避免残留。若不需要修改系统代理（例如只用 Git 代理或手动配置），可在设置页关闭「启动代理时自动设置系统代理」。
 
 Git 代理：开启后写入用户级 Git 配置 `git config --global http.proxy / https.proxy`（值为当前混合代理地址，如 `http://127.0.0.1:7890`），对 `git clone/fetch/push` 等 HTTPS 远端生效；关闭代理 / 托盘「退出」时自动清除。命令行同样可用 `cuntrubo-cli gitproxy on|off`。
 
@@ -165,6 +166,19 @@ wails build -tags "with_quic,with_utls,with_clash_api"
 ```
 
 开发调试：`wails dev -tags "with_quic,with_utls,with_clash_api"`。
+
+### 本机升级（make upgrade）
+
+```powershell
+make upgrade                       # 递增 patch 版本 -> 构建 -> 替换本机生产版并重启
+make upgrade UPGRADE_ARGS=-DryRun  # 只预览，不递增版本、不构建
+make upgrade BUMP_ARGS="-Part minor"
+make upgrade INSTALL_DIR=D:/App/Tools/cuntrubo
+```
+
+- 版本号以根目录 `VERSION` 为准，`scripts/bump-version.ps1` 会同步写入 `internal/engine/engine.go` 与 `wails.json`，`make verify` 校验三处一致。
+- 生产安装目录解析顺序：`INSTALL_DIR`（可写入被 gitignore 的 `local.mk`，如 `INSTALL_DIR := D:/App/Tools/cuntrubo`）、环境变量 `CUNTRUBO_INSTALL_DIR`、运行中的 `cuntrubo.exe` 所在目录、卸载注册表项。
+- 升级流程：请求运行中的实例优雅退出（`--quit`，旧版本不支持时强制结束并清理残留的系统代理 / Git 代理）→ 备份为 `cuntrubo.exe.bak` → 替换并校验 SHA-256 → 启动新版本。若升级前代理处于运行状态，新版本以 `--start-proxy` 启动以恢复代理、系统代理与 Git 代理；新版本启动失败会自动回滚到备份。
 
 ### 构建标签说明
 

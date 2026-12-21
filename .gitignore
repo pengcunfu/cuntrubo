@@ -4,3 +4,5 @@ frontend/dist/
 bin/
 *.exe
 *.exe.tmp
+
+local.mk

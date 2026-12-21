@@ -94,10 +94,6 @@ export function SetSortBy(arg1) {
   return window['go']['main']['App']['SetSortBy'](arg1);
 }
 
-export function SetSystemProxy(arg1) {
-  return window['go']['main']['App']['SetSystemProxy'](arg1);
-}
-
 export function SetTheme(arg1) {
   return window['go']['main']['App']['SetTheme'](arg1);
 }

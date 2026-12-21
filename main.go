@@ -22,14 +22,21 @@ func main() {
 	// 静默启动：--silent 参数（开机自启场景）或设置里的 silent_start。
 	// 启动时隐藏主窗口，仅显示托盘图标；点击托盘图标可唤起主窗口。
 	app.silent = hasArg("--silent") || app.store.Settings().SilentStart
+	// --start-proxy：供升级脚本在替换 exe 后恢复升级前的代理运行状态。
+	app.startProxy = hasArg("--start-proxy")
 
 	err = wails.Run(&options.App{
 		StartHidden: app.silent,
 		SingleInstanceLock: &options.SingleInstanceLock{
 			UniqueId: "cuntrubo",
 			// 已在运行（可能静默在托盘）时再次启动：唤起主窗口而不是开新实例。
+			// --quit：升级脚本用来请求正在运行的实例优雅退出（清理系统代理 / Git 代理）。
 			// 以 --silent 触发的二次启动（如开机自启）不打扰用户，保持窗口隐藏。
 			OnSecondInstanceLaunch: func(data options.SecondInstanceData) {
+				if hasArgIn(data.Args, "--quit") {
+					go app.Quit()
+					return
+				}
 				if hasArgIn(data.Args, "--silent") {
 					return
 				}

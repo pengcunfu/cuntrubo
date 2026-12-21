@@ -71,6 +71,7 @@ func DefaultSettings() Settings {
 	return Settings{
 		ListenAddr:           "127.0.0.1:7890",
 		Mode:                 "rule",
+		SystemProxy:          true,
 		ClashAPI:             true,
 		ClashAPIAddr:         "127.0.0.1:9090",
 		TestURL:              "https://www.gstatic.com/generate_204",
@@ -126,6 +127,10 @@ func (s *Store) load() error {
 		if json.Unmarshal(b, &raw) == nil {
 			if _, ok := raw["auto_delay_interval"]; !ok {
 				s.settings.AutoDelayInterval = DefaultAutoDelayInterval
+			}
+			// 旧版本默认不设置系统代理；新版本默认开启，让「启动/停止代理」成为一键总开关。
+			if _, ok := raw["system_proxy"]; !ok {
+				s.settings.SystemProxy = true
 			}
 		}
 	} else if !os.IsNotExist(err) {
