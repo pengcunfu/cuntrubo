@@ -7,11 +7,15 @@ export function AddProfile(arg1:engine.Profile):Promise<engine.Profile>;
 
 export function CancelTest():Promise<void>;
 
+export function CheckUpdate():Promise<main.UpdateState>;
+
 export function ClearLogs():Promise<void>;
 
 export function CloseAllConnections():Promise<number>;
 
 export function CloseConnection(arg1:string):Promise<void>;
+
+export function DownloadUpdate():Promise<void>;
 
 export function GetConnections():Promise<engine.ConnectionSnapshot>;
 
@@ -19,9 +23,13 @@ export function GetLogs():Promise<Array<engine.LogEntry>>;
 
 export function GetState():Promise<main.State>;
 
+export function GetUpdateState():Promise<main.UpdateState>;
+
 export function ImportFromURL(arg1:string,arg2:string):Promise<number>;
 
 export function ImportLink(arg1:string):Promise<number>;
+
+export function InstallUpdate():Promise<void>;
 
 export function OpenConfigFile():Promise<void>;
 

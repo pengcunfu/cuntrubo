@@ -66,6 +66,7 @@ type Settings struct {
 	Theme                string   `json:"theme"`                // 界面主题：light / dark
 	DirectDomains        []string `json:"direct_domains"`       // 直连域名后缀（内置 + 自定义）
 	SmartRoute           bool     `json:"smart_route"`          // 智能分流：国内域名/IP 规则集直连、国外域名走代理
+	AutoCheckUpdate      bool     `json:"auto_check_update"`    // 启动时自动检查更新
 }
 
 // DefaultSettings 返回默认设置。
@@ -87,6 +88,7 @@ func DefaultSettings() Settings {
 		Theme:                "light",
 		DirectDomains:        BuiltinDirectDomains(),
 		SmartRoute:           true,
+		AutoCheckUpdate:      true,
 	}
 }
 

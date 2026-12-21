@@ -4,16 +4,25 @@ import (
 	"context"
 	"embed"
 	"log"
+	"os"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+
+	"cuntrubo/internal/updater"
 )
 
 //go:embed all:frontend/dist
 var assets embed.FS
 
 func main() {
+	// 自更新助手模式：以 --apply-update 启动的第二进程，不获取单实例锁、不创建窗口，
+	// 等待旧进程退出后完成 exe 替换、重启与看门狗回滚。
+	if updater.IsApplyHelper(os.Args[1:]) {
+		os.Exit(updater.RunApplyHelper(os.Args[1:]))
+	}
+
 	app, err := NewApp()
 	if err != nil {
 		log.Fatalf("初始化失败: %v", err)

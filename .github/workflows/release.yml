@@ -1,0 +1,311 @@
+# GitHub Actions 发布流水线
+# 触发：
+#   - 推送 v* tag：构建 Windows 桌面版 + Windows/Linux CLI，生成 latest.json，发布 GitHub Release
+#   - workflow_dispatch：只构建并上传 artifact，不发布 Release
+#
+# 发布前需确保 VERSION / internal/engine/engine.go / wails.json 三处版本一致（make verify），
+# 且 tag 名与版本一致（v0.1.0 <-> VERSION=0.1.0）。
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GO_TAGS: with_quic,with_utls,with_clash_api
+  WAILS_VERSION: v2.15.0
+  NODE_VERSION: '24'
+
+jobs:
+  # 单元测试 + 版本一致性校验（Linux 上跑，速度快）
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: 校验版本文件一致
+        shell: bash
+        run: |
+          chmod +x scripts/*.sh 2>/dev/null || true
+          VER=$(tr -d ' \r\n' < VERSION)
+          echo "VERSION=$VER"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${VER}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} 与 VERSION=${VER} 不一致"
+            exit 1
+          fi
+          grep -q "const Version = \"${VER}\"" internal/engine/engine.go
+          grep -q "\"productVersion\": \"${VER}\"" wails.json
+
+      - name: 运行测试
+        shell: bash
+        run: go test -tags "$GO_TAGS" ./internal/... ./cmd/...
+
+      - name: go vet
+        shell: bash
+        run: go vet -tags "$GO_TAGS" ./internal/... ./cmd/...
+
+  # Windows 桌面版 + Windows CLI
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码（完整历史，生成发布说明用）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 安装 MinGW-w64 (GCC，sing-box 部分依赖需要 cgo)
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+          path-type: inherit
+
+      - name: 确认 GCC 可用并加入 PATH
+        shell: pwsh
+        run: |
+          $candidates = @(
+            (Join-Path "${{ steps.msys2.outputs.msys2-location }}" "ucrt64\bin"),
+            "C:\msys64\ucrt64\bin"
+          )
+          foreach ($d in $candidates) {
+            if ($d -and (Test-Path (Join-Path $d "gcc.exe"))) {
+              $d | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:PATH = "$d;$env:PATH"
+              Write-Host "使用 GCC: $d"
+              break
+            }
+          }
+          gcc --version
+          if ($LASTEXITCODE -ne 0) { throw "GCC 未找到" }
+
+      - name: 确定版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $ver = (Get-Content VERSION -Raw).Trim()
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -ne "v$ver") {
+            throw "tag ${{ github.ref_name }} 与 VERSION=$ver 不一致"
+          }
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "版本号: $ver"
+
+      - name: 安装 Wails CLI
+        shell: pwsh
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
+          if ($LASTEXITCODE -ne 0) { throw "wails install failed" }
+          $gobin = Join-Path (go env GOPATH) "bin"
+          $gobin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$gobin;$env:PATH"
+          wails version
+
+      - name: 构建前端
+        working-directory: frontend
+        shell: pwsh
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+
+      - name: 构建桌面版（Wails）
+        shell: pwsh
+        run: |
+          wails build -s -platform windows/amd64 -tags "${{ env.GO_TAGS }}"
+          if ($LASTEXITCODE -ne 0) { throw "wails build failed" }
+          if (-not (Test-Path "build/bin/cuntrubo.exe")) { throw "build/bin/cuntrubo.exe 未生成" }
+
+      - name: 构建 CLI（Windows x64）
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          $ver = "${{ steps.ver.outputs.version }}"
+          Copy-Item "build/bin/cuntrubo.exe" "artifacts/cuntrubo-$ver-windows-x64.exe" -Force
+          go build -tags "${{ env.GO_TAGS }}" -o "artifacts/cuntrubo-cli-$ver-windows-x64.exe" ./cmd/cuntrubo-cli/
+          if ($LASTEXITCODE -ne 0) { throw "CLI build failed" }
+          Get-ChildItem artifacts -File | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Linux CLI（amd64 + arm64，静态链接）
+  build-linux:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: 构建 CLI（Linux amd64 / arm64）
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER=$(tr -d ' \r\n' < VERSION)
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${VER}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} 与 VERSION=${VER} 不一致"
+            exit 1
+          fi
+          mkdir -p artifacts
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags "$GO_TAGS" -o "artifacts/cuntrubo-cli-${VER}-linux-amd64" ./cmd/cuntrubo-cli/
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags "$GO_TAGS" -o "artifacts/cuntrubo-cli-${VER}-linux-arm64" ./cmd/cuntrubo-cli/
+          ls -la artifacts
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-build
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # 汇总产物、生成 latest.json、发布 Release（仅 tag 触发）
+  release:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码（完整历史，生成发布说明用）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 下载全部构建产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: '*-build'
+          path: dist
+          merge-multiple: true
+
+      - name: 生成 latest.json、SHA256 与发布说明
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VER=$(tr -d ' \r\n' < VERSION)
+          TAG="v${VER}"
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          ls -la dist
+          # 自上一 tag 以来的提交作为更新说明；首次发布取最近 50 条提交
+          PREV=$(git describe --tags --abbrev=0 "${GITHUB_SHA}~1" 2>/dev/null || true)
+          if [ -n "$PREV" ] && [ "$PREV" != "$TAG" ]; then
+            git log --pretty=format:"- %s" "${PREV}..${GITHUB_SHA}" > /tmp/commits.txt
+          else
+            git log --pretty=format:"- %s" -n 50 "${GITHUB_SHA}" > /tmp/commits.txt
+          fi
+          echo "" >> /tmp/commits.txt
+          COMMITS_FILE=/tmp/commits.txt python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          ver = os.environ["VER"]
+          tag = os.environ["TAG"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          dist = pathlib.Path("dist")
+          mapping = {
+              "desktop-windows-x64": f"cuntrubo-{ver}-windows-x64.exe",
+              "cli-windows-x64": f"cuntrubo-cli-{ver}-windows-x64.exe",
+              "cli-linux-amd64": f"cuntrubo-cli-{ver}-linux-amd64",
+              "cli-linux-arm64": f"cuntrubo-cli-{ver}-linux-arm64",
+          }
+          assets = {}
+          for key, name in mapping.items():
+              p = dist / name
+              if not p.is_file():
+                  raise SystemExit(f"缺少构建产物: {p}")
+              sha = hashlib.sha256(p.read_bytes()).hexdigest()
+              assets[key] = {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "sha256": sha,
+                  "size": p.stat().st_size,
+              }
+              (dist / f"{name}.sha256").write_text(f"{sha}  {name}\n", encoding="utf-8")
+          notes = pathlib.Path(os.environ["COMMITS_FILE"]).read_text(encoding="utf-8").strip()
+          manifest = {
+              "version": ver,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": notes,
+              "url": assets["desktop-windows-x64"]["url"],
+              "sha256": assets["desktop-windows-x64"]["sha256"],
+              "assets": assets,
+          }
+          (dist / "latest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+          )
+          body = [f"## cuntrubo {ver}", "", "### 更新内容", "", notes, "", "### 下载", ""]
+          body.append("| 文件 | 平台 | SHA256 |")
+          body.append("| --- | --- | --- |")
+          desc = {
+              "desktop-windows-x64": "Windows 桌面版（自动更新）",
+              "cli-windows-x64": "Windows CLI",
+              "cli-linux-amd64": "Linux CLI x86_64（静态）",
+              "cli-linux-arm64": "Linux CLI ARM64（静态）",
+          }
+          for key, name in mapping.items():
+              body.append(f"| `{name}` | {desc[key]} | `{assets[key]['sha256'][:16]}…` |")
+          body.append("")
+          body.append("> 桌面版可在应用内「关于 → 检查更新」自动下载、校验并安装；CLI 可运行 `cuntrubo-cli update`。")
+          pathlib.Path("RELEASE_NOTES.md").write_text("\n".join(body) + "\n", encoding="utf-8")
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+          cat RELEASE_NOTES.md
+
+      - name: 发布 GitHub Release（仅 tag 触发）
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "cuntrubo $VER" \
+            --notes-file RELEASE_NOTES.md \
+            --latest
+
+      - name: 上传发布产物（workflow_dispatch 手动下载）
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/*
+          retention-days: 30

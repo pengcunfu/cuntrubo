@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"cuntrubo/internal/engine"
 	"cuntrubo/internal/gitproxy"
 	"cuntrubo/internal/tray"
+	"cuntrubo/internal/updater"
 )
 
 // App 是暴露给前端的应用对象。
@@ -29,6 +31,9 @@ type App struct {
 	quitOnce   sync.Once
 	silent     bool // 静默启动：启动时不显示主窗口
 	startProxy bool // --start-proxy：启动时立即运行代理（升级后恢复原状态）
+
+	updateMu    sync.Mutex
+	updateState UpdateState
 }
 
 // State 是前端需要的完整状态快照。
@@ -44,6 +49,27 @@ type State struct {
 	GitProxyURL string               `json:"git_proxy_url"` // 当前 Git 全局代理地址（未开启为空）
 	Total       int                  `json:"total"`         // 全部节点数（未过滤）
 	Test        engine.TestProgress  `json:"test"`          // 当前测速进度
+}
+
+// UpdateState 是更新检查与下载的状态快照（暴露给前端）。
+type UpdateState struct {
+	CurrentVersion  string `json:"current_version"`
+	LatestVersion   string `json:"latest_version"`
+	HasUpdate       bool   `json:"has_update"`
+	Checking        bool   `json:"checking"`
+	Downloading     bool   `json:"downloading"`
+	Downloaded      bool   `json:"downloaded"`
+	Progress        int    `json:"progress"`         // 下载进度 0-100，总大小未知时为 -1
+	DownloadedBytes int64  `json:"downloaded_bytes"` // 已下载字节
+	TotalBytes      int64  `json:"total_bytes"`      // 总字节，未知为 -1
+	Notes           string `json:"notes"`
+	PublishedAt     string `json:"published_at"`
+	ReleaseURL      string `json:"release_url"`
+	DownloadURL     string `json:"download_url"`
+	SHA256          string `json:"sha256"`
+	Error           string `json:"error"`
+	CheckedAt       int64  `json:"checked_at"`
+	StagedPath      string `json:"-"` // 已下载更新包的本地路径（不暴露给前端）
 }
 
 // NewApp 创建应用。
@@ -96,6 +122,8 @@ func defaultDataDir() (string, error) {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	// 写入更新就绪标记：若本次启动由更新助手拉起，助手据此确认新版本启动成功。
+	_ = updater.WriteReadyMarker(a.store.Dir(), engine.Version)
 	// 自动启动代理：上次退出时处于运行状态则直接启动
 	s := a.store.Settings()
 	if s.AutoStart || a.startProxy {
@@ -109,6 +137,17 @@ func (a *App) startup(ctx context.Context) {
 		}
 	}
 	a.startTray()
+	// 启动后延迟自动检查更新（静默，不打断用户；有新版本通过 update-state 事件通知界面）
+	if s.AutoCheckUpdate {
+		go func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
+			_, _ = a.CheckUpdate()
+		}()
+	}
 }
 
 // startTray 启动系统托盘图标。
@@ -650,6 +689,181 @@ func (a *App) OpenConfigFile() error {
 // OpenDataDir 在文件管理器中打开数据目录。
 func (a *App) OpenDataDir() {
 	_ = openInFileManager(a.store.Dir())
+}
+
+// ---------- 检查更新 / 自动更新 ----------
+
+// GetUpdateState 返回当前更新状态（供前端初始化）。
+func (a *App) GetUpdateState() UpdateState {
+	a.updateMu.Lock()
+	defer a.updateMu.Unlock()
+	st := a.updateState
+	if st.CurrentVersion == "" {
+		st.CurrentVersion = engine.Version
+	}
+	return st
+}
+
+func (a *App) emitUpdateState(st UpdateState) {
+	if a.ctx != nil {
+		wailsruntime.EventsEmit(a.ctx, "update-state", st)
+	}
+}
+
+// CheckUpdate 拉取更新清单并比较版本（手动点击或启动自动检查都会调用）。
+func (a *App) CheckUpdate() (UpdateState, error) {
+	a.updateMu.Lock()
+	if a.updateState.Checking {
+		st := a.updateState
+		a.updateMu.Unlock()
+		return st, nil
+	}
+	a.updateState.Checking = true
+	a.updateState.Error = ""
+	a.updateState.CurrentVersion = engine.Version
+	st := a.updateState
+	a.updateMu.Unlock()
+	a.emitUpdateState(st)
+
+	info, err := updater.Check(engine.Version)
+
+	a.updateMu.Lock()
+	a.updateState.Checking = false
+	a.updateState.CheckedAt = time.Now().Unix()
+	if err != nil {
+		a.updateState.Error = err.Error()
+		st = a.updateState
+		a.updateMu.Unlock()
+		a.emitUpdateState(st)
+		return st, err
+	}
+	sameVersion := a.updateState.LatestVersion == info.LatestVersion
+	a.updateState.LatestVersion = info.LatestVersion
+	a.updateState.HasUpdate = info.HasUpdate
+	a.updateState.Notes = info.Notes
+	a.updateState.PublishedAt = info.PublishedAt
+	a.updateState.ReleaseURL = info.ReleaseURL
+	a.updateState.DownloadURL = info.URL
+	a.updateState.SHA256 = info.SHA256
+	if !sameVersion || !info.HasUpdate {
+		// 目标版本变化或已无更新：丢弃之前下载的暂存状态
+		a.updateState.Downloaded = false
+		a.updateState.Progress = 0
+		a.updateState.DownloadedBytes = 0
+		a.updateState.TotalBytes = 0
+		a.updateState.StagedPath = ""
+	}
+	st = a.updateState
+	a.updateMu.Unlock()
+	a.emitUpdateState(st)
+	return st, nil
+}
+
+// DownloadUpdate 下载最新版本安装包并做 SHA-256 校验，进度通过 update-state 事件推送。
+func (a *App) DownloadUpdate() error {
+	a.updateMu.Lock()
+	st := a.updateState
+	if st.Downloading {
+		a.updateMu.Unlock()
+		return errors.New("正在下载更新，请稍候")
+	}
+	if !st.HasUpdate || st.DownloadURL == "" || st.LatestVersion == "" {
+		a.updateMu.Unlock()
+		return errors.New("没有可用的更新，请先检查更新")
+	}
+	if st.Downloaded && st.StagedPath != "" {
+		if _, err := os.Stat(st.StagedPath); err == nil {
+			a.updateMu.Unlock()
+			return nil
+		}
+	}
+	if runtime.GOOS != "windows" {
+		a.updateMu.Unlock()
+		return errors.New("当前平台不支持应用内自动安装，请前往发布页下载")
+	}
+	a.updateState.Downloading = true
+	a.updateState.Downloaded = false
+	a.updateState.Progress = 0
+	a.updateState.DownloadedBytes = 0
+	a.updateState.TotalBytes = 0
+	a.updateState.Error = ""
+	a.updateState.StagedPath = ""
+	a.updateMu.Unlock()
+	a.emitUpdateState(a.GetUpdateState())
+
+	name := fmt.Sprintf("cuntrubo-%s-windows-x64.exe", st.LatestVersion)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	var lastPct = -1
+	var lastEmit time.Time
+	path, err := updater.Download(ctx, st.DownloadURL, st.SHA256, updater.UpdateDir(), name, func(done, total int64) {
+		a.updateMu.Lock()
+		a.updateState.DownloadedBytes = done
+		a.updateState.TotalBytes = total
+		pct := -1
+		if total > 0 {
+			pct = int(done * 100 / total)
+			if pct > 100 {
+				pct = 100
+			}
+			a.updateState.Progress = pct
+		}
+		a.updateMu.Unlock()
+		// 节流：百分比变化或每 300ms 推送一次
+		if pct != lastPct || time.Since(lastEmit) > 300*time.Millisecond {
+			lastPct = pct
+			lastEmit = time.Now()
+			a.emitUpdateState(a.GetUpdateState())
+		}
+	})
+
+	a.updateMu.Lock()
+	a.updateState.Downloading = false
+	if err != nil {
+		a.updateState.Error = err.Error()
+	} else {
+		a.updateState.Downloaded = true
+		a.updateState.Progress = 100
+		a.updateState.StagedPath = path
+	}
+	a.updateMu.Unlock()
+	a.emitUpdateState(a.GetUpdateState())
+	return err
+}
+
+// InstallUpdate 退出当前进程，由内嵌更新助手替换 exe 并重启新版本（失败自动回滚）。
+func (a *App) InstallUpdate() error {
+	a.updateMu.Lock()
+	st := a.updateState
+	a.updateMu.Unlock()
+	if !st.Downloaded || st.StagedPath == "" {
+		return errors.New("请先下载更新")
+	}
+	if runtime.GOOS != "windows" {
+		return errors.New("当前平台不支持应用内自动安装，请前往发布页下载")
+	}
+	// 记录代理状态：升级前在运行则新版以 --start-proxy 启动恢复代理 / 系统代理 / Git 代理
+	startProxy := a.engine.Running() || a.sysProxyOnSafe()
+	a.cleanup()
+	err := updater.ApplySelf(updater.InstallOptions{
+		NewExe:     st.StagedPath,
+		DataDir:    a.store.Dir(),
+		Version:    st.LatestVersion,
+		SHA256:     st.SHA256,
+		StartProxy: startProxy,
+	})
+	if err != nil {
+		if startProxy {
+			_ = a.StartProxy()
+		}
+		return err
+	}
+	// 给前端返回结果后退出主进程，助手等待本进程退出后再替换 exe
+	go func() {
+		time.Sleep(400 * time.Millisecond)
+		a.Quit()
+	}()
+	return nil
 }
 
 // hasArg 判断命令行参数中是否存在指定开关（如 --silent）。

@@ -12,6 +12,8 @@ param(
     [ValidateSet('patch', 'minor', 'major')]
     [string]$Part = 'patch',
 
+    [string]$Set = '',
+
     [string]$Root = '',
 
     [switch]$DryRun
@@ -40,17 +42,26 @@ if ($current -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
     exit 1
 }
 
-$major = [int]$Matches[1]
-$minor = [int]$Matches[2]
-$patch = [int]$Matches[3]
+if (-not [string]::IsNullOrWhiteSpace($Set)) {
+    $exact = $Set.Trim()
+    if ($exact -notmatch '^\d+\.\d+\.\d+$') {
+        Write-Error "-Set '$exact' is not semver (expected x.y.z)"
+        exit 1
+    }
+    $new = $exact
+} else {
+    $major = [int]$Matches[1]
+    $minor = [int]$Matches[2]
+    $patch = [int]$Matches[3]
 
-switch ($Part) {
-    'major' { $major++; $minor = 0; $patch = 0 }
-    'minor' { $minor++; $patch = 0 }
-    default { $patch++ }
+    switch ($Part) {
+        'major' { $major++; $minor = 0; $patch = 0 }
+        'minor' { $minor++; $patch = 0 }
+        default { $patch++ }
+    }
+
+    $new = "$major.$minor.$patch"
 }
-
-$new = "$major.$minor.$patch"
 
 if ($DryRun) {
     Write-Output "[dry-run] version would change: $current -> $new"

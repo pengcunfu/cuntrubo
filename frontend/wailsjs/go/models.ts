@@ -201,6 +201,7 @@ export namespace engine {
 	    theme: string;
 	    direct_domains: string[];
 	    smart_route: boolean;
+	    auto_check_update: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new Settings(source);
@@ -232,6 +233,7 @@ export namespace engine {
 	        this.theme = source["theme"];
 	        this.direct_domains = source["direct_domains"];
 	        this.smart_route = source["smart_route"];
+	        this.auto_check_update = source["auto_check_update"];
 	    }
 	}
 	export class TrafficStats {
@@ -522,6 +524,48 @@ export namespace main {
 		    }
 		    return a;
 		}
+	}
+	export class UpdateState {
+	    current_version: string;
+	    latest_version: string;
+	    has_update: boolean;
+	    checking: boolean;
+	    downloading: boolean;
+	    downloaded: boolean;
+	    progress: number;
+	    downloaded_bytes: number;
+	    total_bytes: number;
+	    notes: string;
+	    published_at: string;
+	    release_url: string;
+	    download_url: string;
+	    sha256: string;
+	    error: string;
+	    checked_at: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new UpdateState(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.current_version = source["current_version"];
+	        this.latest_version = source["latest_version"];
+	        this.has_update = source["has_update"];
+	        this.checking = source["checking"];
+	        this.downloading = source["downloading"];
+	        this.downloaded = source["downloaded"];
+	        this.progress = source["progress"];
+	        this.downloaded_bytes = source["downloaded_bytes"];
+	        this.total_bytes = source["total_bytes"];
+	        this.notes = source["notes"];
+	        this.published_at = source["published_at"];
+	        this.release_url = source["release_url"];
+	        this.download_url = source["download_url"];
+	        this.sha256 = source["sha256"];
+	        this.error = source["error"];
+	        this.checked_at = source["checked_at"];
+	    }
 	}
 
 }

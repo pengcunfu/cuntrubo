@@ -18,6 +18,7 @@ import (
 
 	"cuntrubo/internal/engine"
 	"cuntrubo/internal/gitproxy"
+	"cuntrubo/internal/updater"
 )
 
 const cliVersion = engine.Version
@@ -49,6 +50,7 @@ func usage() {
   cuntrubo-cli config                  打印生成的 sing-box 配置（脱敏）
   cuntrubo-cli test                    本地自测：配置校验 + 端口监听检查
   cuntrubo-cli version                 版本
+  cuntrubo-cli update [--check] [--force] 检查更新 / 自动更新 CLI
 
 全局选项:
   -d, --data-dir <目录>  数据目录（默认 <文档>/FNSoftware/CunTrubo，可用环境变量 CUNTRUBO_HOME）
@@ -56,6 +58,10 @@ func usage() {
 }
 
 func main() {
+	// 自更新助手模式：以 --apply-update 启动的第二进程，等待当前进程退出后替换自身。
+	if updater.IsApplyHelper(os.Args[1:]) {
+		os.Exit(updater.RunApplyHelper(os.Args[1:]))
+	}
 	args, dataDir, err := extractGlobalArgs(os.Args[1:])
 	if err != nil {
 		fatal(err)
@@ -114,6 +120,8 @@ func main() {
 		cmdTest(store)
 	case "version", "-v", "--version":
 		fmt.Printf("cuntrubo %s\n", cliVersion)
+	case "update", "upgrade":
+		cmdUpdate(store, rest)
 	case "fixkey", "_fixkey":
 		cmdFixKey(store)
 	case "help", "-h", "--help":
@@ -138,6 +146,7 @@ func extractGlobalArgs(args []string) ([]string, string, error) {
 		"test-node": true, "mode": true, "listen": true, "direct": true,
 		"gitproxy": true, "git-proxy": true,
 		"config": true, "test": true, "check": true, "version": true,
+		"update": true, "upgrade": true,
 		"-v": true, "--version": true, "help": true, "-h": true, "--help": true,
 	}
 	for i := 0; i < len(args); i++ {

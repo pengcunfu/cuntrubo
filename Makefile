@@ -42,11 +42,12 @@ PS ?= $(if $(wildcard C:/Program$(sp)Files/PowerShell/7/pwsh.exe),pwsh,powershel
 BUILD_ARGS   ?=
 UPGRADE_ARGS ?=
 BUMP_ARGS    ?=
+RELEASE_ARGS ?=
 
 # ============================================================
 .DEFAULT_GOAL := help
 
-.PHONY: help build run upgrade bump-version verify clean
+.PHONY: help build run upgrade bump-version release verify clean
 
 help:
 	@echo "$(APP_ID) - available commands"
@@ -56,11 +57,14 @@ help:
 	@echo "  make run           Run in Wails dev mode"
 	@echo "  make upgrade       Bump patch version, build, then replace the local production exe"
 	@echo "  make bump-version  Bump version only (VERSION + engine.go + wails.json)"
+	@echo "  make release       Tag v<version> and push to GitHub (triggers CI release)"
 	@echo "  make verify        Check VERSION / engine.go / wails.json agree"
 	@echo "  make clean         Remove build output"
 	@echo ""
 	@echo "  make upgrade UPGRADE_ARGS=-DryRun    show what upgrade would do (version not bumped, no build)"
 	@echo "  make upgrade BUMP_ARGS=\"-Part minor\"   choose version bump (default: patch)"
+	@echo "  make bump-version BUMP_ARGS=\"-Set 0.1.0\"   set an exact version"
+	@echo "  make release RELEASE_ARGS=-DryRun     preview the release tag/push"
 	@echo "  make upgrade INSTALL_DIR=D:/path       override production install dir"
 	@echo "  install dir: $(if $(INSTALL_DIR),$(INSTALL_DIR),auto-detect from running process / registry)"
 
@@ -86,6 +90,9 @@ endif
 
 verify:
 	@$(PS) -NoProfile -ExecutionPolicy Bypass -File scripts/verify-version.ps1 $(BUMP_ARGS)
+
+release:
+	@$(PS) -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 $(RELEASE_ARGS)
 
 clean:
 	@rm -rf build/bin frontend/dist

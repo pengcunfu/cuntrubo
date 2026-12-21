@@ -22,6 +22,7 @@ const toast = ref(null)
 const busy = ref(false)
 const sortBy = ref('default')
 const hideInvalid = ref(false)
+const updateState = ref(null)
 
 let toastTimer = null
 function notify(msg, type = 'info') {
@@ -52,9 +53,11 @@ function applyTheme(v) {
     }
   } catch (_) {}
 }
-async function toggleTheme() {
-  const next = theme.value === 'dark' ? 'light' : 'dark'
+async function setTheme(v) {
+  const next = normalizeTheme(v)
+  if (next === theme.value) return
   applyTheme(next)
+  if (settingsForm.value) settingsForm.value.theme = next
   try {
     await api.SetTheme(next)
   } catch (e) {
@@ -110,6 +113,7 @@ let logOff = null
 let stateOff = null
 let testOff = null
 let delayOff = null
+let updateOff = null
 // 后台实时延迟刷新：后端只测延迟（几乎不耗流量），完成后推送全部节点的延迟结果
 function applyDelayResults(results) {
   if (!state.value || !results) return
@@ -138,12 +142,18 @@ onMounted(async () => {
     testProgress.value = p
   })
   delayOff = EventsOn('delay-update', applyDelayResults)
+  updateOff = EventsOn('update-state', applyUpdateState)
+  try {
+    const us = await api.GetUpdateState()
+    if (us) updateState.value = us
+  } catch (_) {}
 })
 onUnmounted(() => {
   if (logOff) logOff()
   if (stateOff) stateOff()
   if (testOff) testOff()
   if (delayOff) delayOff()
+  if (updateOff) updateOff()
   if (connTimer) { clearInterval(connTimer); connTimer = null }
 })
 
@@ -166,13 +176,15 @@ async function toggleProxy() {
   }
 }
 
-async function toggleGitProxy() {
+async function toggleGitProxy(enabled) {
+  const next = enabled === undefined ? !settings.value.git_proxy : !!enabled
   try {
-    await api.SetGitProxy(!settings.value.git_proxy)
-    notify(settings.value.git_proxy ? 'Git 代理已开启' : 'Git 代理已关闭')
+    await api.SetGitProxy(next)
+    notify(next ? 'Git 代理已开启' : 'Git 代理已关闭')
   } catch (e) {
     notify(String(e), 'error')
   }
+  if (settingsForm.value) settingsForm.value.git_proxy = next
   await refresh()
 }
 
@@ -444,6 +456,9 @@ async function saveSettings() {
   const s = { ...settingsForm.value }
   // 直连域名已在「规则」页单独维护，保存设置时沿用当前值，避免覆盖
   s.direct_domains = settings.value.direct_domains || []
+  // 主题与 Git 代理为即时生效项，保存时以当前实际状态为准
+  s.theme = theme.value
+  s.git_proxy = !!settings.value.git_proxy
   try {
     await api.UpdateSettings(s)
     notify('设置已保存')
@@ -548,6 +563,57 @@ function copyText(text) {
 }
 function openURL(url) {
   BrowserOpenURL(url)
+}
+
+// ---------- 检查更新 / 自动更新 ----------
+let updateNotifiedVersion = ''
+function applyUpdateState(s) {
+  if (!s) return
+  const prev = updateState.value
+  updateState.value = s
+  // 自动检查（或手动检查）发现新版本时提示一次
+  if (s.has_update && !s.checking && !s.error && (!prev || !prev.has_update)) {
+    if (updateNotifiedVersion !== s.latest_version) {
+      updateNotifiedVersion = s.latest_version
+      notify('发现新版本 v' + s.latest_version + '，可在「关于」页查看更新')
+    }
+  }
+}
+async function checkUpdate(manual = true) {
+  try {
+    const s = await api.CheckUpdate()
+    applyUpdateState(s)
+    if (manual && s && !s.has_update && !s.error) notify('当前已是最新版本')
+  } catch (e) {
+    if (manual) notify('检查更新失败: ' + e, 'error')
+    try {
+      const us = await api.GetUpdateState()
+      if (us) updateState.value = us
+    } catch (_) {}
+  }
+}
+async function downloadUpdate() {
+  if (!updateState.value?.has_update) return
+  try {
+    await api.DownloadUpdate()
+    notify('更新包已下载并通过 SHA-256 校验')
+  } catch (e) {
+    notify('下载更新失败: ' + e, 'error')
+    try {
+      const us = await api.GetUpdateState()
+      if (us) updateState.value = us
+    } catch (_) {}
+  }
+}
+async function installUpdate() {
+  if (!updateState.value?.downloaded) return
+  if (!window.confirm('将退出当前程序，替换为新版本后自动重启。代理会在重启后恢复运行，是否继续？')) return
+  try {
+    await api.InstallUpdate()
+    notify('正在重启并安装更新…')
+  } catch (e) {
+    notify('安装更新失败: ' + e, 'error')
+  }
 }
 
 // ---------- 日志 ----------
@@ -891,15 +957,6 @@ function isInvalid(p) {
       <div class="sidebar-foot">
         <button v-if="running" class="side-proxy danger" :disabled="busy" @click="toggleProxy">停止代理</button>
         <button v-else class="side-proxy primary" :disabled="busy" @click="toggleProxy">启动代理</button>
-        <label class="side-git" :title="state.git_proxy ? 'git config --global → ' + state.git_proxy_url : 'git config --global http.proxy / https.proxy'">
-          <span>Git 代理</span>
-          <input type="checkbox" class="switch" :checked="settings.git_proxy" @change="toggleGitProxy">
-        </label>
-        <div class="side-row">
-          <button class="side-theme" :title="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'" @click="toggleTheme">
-            <i :class="theme === 'dark' ? 'ri-sun-line' : 'ri-moon-line'"></i>
-          </button>
-        </div>
       </div>
     </aside>
 
@@ -1266,15 +1323,26 @@ anytls://密码@host:443?…"></textarea>
                 <label>后台实时延迟刷新间隔（秒，0 关闭）</label>
                 <input v-model.number="settingsForm.auto_delay_interval" type="number" min="0" max="3600">
               </div>
+              <div class="field">
+                <label>界面主题</label>
+                <select :value="theme" @change="setTheme($event.target.value)">
+                  <option value="light">浅色</option>
+                  <option value="dark">深色</option>
+                </select>
+              </div>
             </div>
             <div class="options-row">
               <label class="check"><input type="checkbox" v-model="settingsForm.system_proxy"> 启动代理时自动设置系统代理（关闭则仅启动本地引擎）</label>
-              <label class="check"><input type="checkbox" v-model="settingsForm.git_proxy"> 启动代理时自动设置 Git 代理（git config --global http.proxy / https.proxy）</label>
+              <label class="check" :title="state.git_proxy ? 'git config --global → ' + state.git_proxy_url : 'git config --global http.proxy / https.proxy'">
+                <input type="checkbox" :checked="!!settings.git_proxy" @change="toggleGitProxy($event.target.checked)">
+                Git 代理（立即写入 git config --global http.proxy / https.proxy，启动代理时自动应用）
+              </label>
               <label class="check"><input type="checkbox" v-model="settingsForm.auto_start"> 启动应用时自动运行代理</label>
               <label class="check"><input type="checkbox" v-model="settingsForm.auto_launch"> 开机自启动（随系统登录自动运行本程序）</label>
               <label class="check"><input type="checkbox" v-model="settingsForm.silent_start"> 静默启动（启动时不显示主窗口，仅在系统托盘运行）</label>
               <label class="check"><input type="checkbox" v-model="settingsForm.auto_switch_best"> 自动切换最佳节点（定时巡检，选速度/延迟最优的节点）</label>
               <label class="check"><input type="checkbox" v-model="settingsForm.hide_invalid"> 隐藏测速失效的节点</label>
+              <label class="check"><input type="checkbox" v-model="settingsForm.auto_check_update"> 启动时自动检查更新</label>
               <label class="check"><input type="checkbox" v-model="settingsForm.clash_api"> 开启 Clash API（供第三方面板使用）</label>
             </div>
             <div v-if="settingsForm.clash_api" class="form-grid" style="margin-top:10px">
@@ -1383,8 +1451,45 @@ anytls://密码@host:443?…"></textarea>
           </div>
 
           <div class="card">
+            <div class="card-title">软件更新</div>
+            <div class="update-row">
+              <button class="small" :disabled="updateState?.checking || updateState?.downloading" @click="checkUpdate(true)">
+                {{ updateState?.checking ? '检查中…' : '检查更新' }}
+              </button>
+              <span v-if="updateState?.error" class="update-msg error">{{ updateState.error }}</span>
+              <span v-else-if="updateState?.has_update" class="update-msg">
+                发现新版本 <b>v{{ updateState.latest_version }}</b><template v-if="updateState.downloaded">（已下载）</template>
+              </span>
+              <span v-else-if="updateState?.checked_at" class="update-msg ok">当前已是最新版本</span>
+              <span v-else class="update-msg">更新源：GitHub Releases</span>
+            </div>
+            <template v-if="updateState?.has_update">
+              <div v-if="updateState.notes" class="update-notes">{{ updateState.notes }}</div>
+              <div class="row gap" style="margin-top:10px">
+                <button class="primary" :disabled="updateState.downloading" @click="downloadUpdate">
+                  {{ updateState.downloading ? '下载中…' : (updateState.downloaded ? '重新下载' : '下载更新') }}
+                </button>
+                <button v-if="updateState.downloaded" class="primary" :disabled="updateState.downloading" @click="installUpdate">重启并安装</button>
+                <button class="ghost" @click="openURL(updateState.release_url)">查看发布页</button>
+              </div>
+              <div v-if="updateState.downloading" class="update-progress">
+                <div class="update-progress-bar" :style="{ width: Math.max(updateState.progress || 0, 0) + '%' }"></div>
+              </div>
+              <div v-if="updateState.downloading" class="hint" style="margin-top:6px">
+                <template v-if="updateState.progress >= 0">{{ updateState.progress }}% · </template>
+                {{ fmtBytes(updateState.downloaded_bytes) }}<template v-if="updateState.total_bytes > 0"> / {{ fmtBytes(updateState.total_bytes) }}</template>
+              </div>
+              <div class="hint" style="margin-top:8px">
+                更新包下载后会自动校验 SHA-256；安装时自动替换程序并重启（代理状态会恢复），若新版本启动失败会自动回滚到旧版本。
+              </div>
+            </template>
+          </div>
+
+          <div class="card">
             <div class="card-title">相关链接</div>
             <div class="about-links">
+              <button class="small" @click="openURL('https://github.com/pengcunfu/cuntrubo')">项目主页</button>
+              <button class="small" @click="openURL('https://github.com/pengcunfu/cuntrubo/releases')">更新日志 / 发布页</button>
               <button class="small" @click="openURL('https://sing-box.sagernet.org/')">sing-box 文档</button>
               <button class="small" @click="openURL('https://github.com/SagerNet/sing-box')">sing-box 源码</button>
             </div>
@@ -1404,7 +1509,9 @@ anytls://密码@host:443?…"></textarea>
 
     <!-- 底部状态条 -->
     <footer class="statusbar">
-      <button class="sb-btn sb-ver" @click="switchTab('about')" title="关于 cuntrubo">v{{ state.version }}</button>
+      <button class="sb-btn sb-ver" @click="switchTab('about')" :title="updateState?.has_update ? '发现新版本 v' + updateState.latest_version + '，点击查看' : '关于 cuntrubo'">
+        v{{ state.version }}<span v-if="updateState?.has_update" class="sb-update-dot"></span>
+      </button>
       <span class="sb-sep"></span>
       <span v-if="running" class="sb-rates">
         <span>↑ {{ fmtRate(status.traffic?.up_rate) }}</span>
@@ -1612,6 +1719,7 @@ anytls://密码@host:443?…"></textarea>
 .sb-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .sb-btn.primary:hover { background: var(--accent-2); border-color: var(--accent-2); color: #fff; }
 .sb-ver { font-variant-numeric: tabular-nums; }
+.sb-update-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); margin-left: 2px; }
 .sb-sep { width: 1px; height: 14px; background: var(--border); flex-shrink: 0; }
 .sb-rates { display: inline-flex; gap: 10px; flex-shrink: 0; color: var(--text); font-variant-numeric: tabular-nums; }
 .sb-spacer { flex: 1; min-width: 8px; }
@@ -1625,19 +1733,6 @@ anytls://密码@host:443?…"></textarea>
   border-top: 1px solid var(--border);
 }
 .side-proxy { width: 100%; height: 32px; padding: 0 10px; border-radius: 8px; font-size: 13px; font-weight: 500; }
-.side-git {
-  display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  font-size: 12px; color: var(--text-2); cursor: pointer;
-}
-.side-git .switch { width: 32px; height: 18px; flex-shrink: 0; }
-.side-git .switch::after { width: 12px; height: 12px; }
-.side-git .switch:checked::after { transform: translateX(14px); }
-.side-row { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
-.side-theme {
-  width: 28px; height: 28px; padding: 0; flex-shrink: 0;
-  display: inline-flex; align-items: center; justify-content: center;
-  border-radius: 7px; font-size: 15px;
-}
 
 /* 布局 */
 .sidebar {
@@ -1661,6 +1756,19 @@ anytls://密码@host:443?…"></textarea>
 .about-row > b { font-weight: 500; }
 .about-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; user-select: text; }
 .about-links { display: flex; gap: 8px; flex-wrap: wrap; }
+/* 软件更新 */
+.update-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.update-msg { font-size: 13px; color: var(--text-2); }
+.update-msg.ok { color: var(--green); }
+.update-msg.error { color: var(--danger-text); }
+.update-notes {
+  margin-top: 10px; padding: 10px 12px; border-radius: 8px;
+  background: var(--bg-3); border: 1px solid var(--border);
+  font-size: 12.5px; line-height: 1.6; white-space: pre-wrap;
+  max-height: 160px; overflow: auto; user-select: text;
+}
+.update-progress { margin-top: 10px; height: 6px; border-radius: 3px; background: var(--bg-3); overflow: hidden; }
+.update-progress-bar { height: 100%; background: var(--accent); transition: width .2s; }
 /* 路由模式切换 */
 .mode-seg {
   display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0;
@@ -1690,17 +1798,6 @@ anytls://密码@host:443?…"></textarea>
 }
 .nav-item.active .badge { background: var(--accent-soft-strong); color: var(--accent); }
 
-.switch {
-  appearance: none; width: 38px; height: 21px; border-radius: 12px;
-  background: var(--bg-3); border: 1px solid var(--border); position: relative; cursor: pointer;
-  transition: background .2s;
-}
-.switch::after {
-  content: ''; position: absolute; top: 2px; left: 2px; width: 15px; height: 15px;
-  border-radius: 50%; background: var(--switch-knob); transition: transform .2s, background .2s;
-}
-.switch:checked { background: var(--accent); border-color: var(--accent); }
-.switch:checked::after { transform: translateX(17px); background: #fff; }
 .hint { font-size: 12px; color: var(--text-2); margin-top: 8px; }
 
 /* 主区域 */

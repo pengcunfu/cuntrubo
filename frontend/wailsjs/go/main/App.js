@@ -10,6 +10,10 @@ export function CancelTest() {
   return window['go']['main']['App']['CancelTest']();
 }
 
+export function CheckUpdate() {
+  return window['go']['main']['App']['CheckUpdate']();
+}
+
 export function ClearLogs() {
   return window['go']['main']['App']['ClearLogs']();
 }
@@ -20,6 +24,10 @@ export function CloseAllConnections() {
 
 export function CloseConnection(arg1) {
   return window['go']['main']['App']['CloseConnection'](arg1);
+}
+
+export function DownloadUpdate() {
+  return window['go']['main']['App']['DownloadUpdate']();
 }
 
 export function GetConnections() {
@@ -34,12 +42,20 @@ export function GetState() {
   return window['go']['main']['App']['GetState']();
 }
 
+export function GetUpdateState() {
+  return window['go']['main']['App']['GetUpdateState']();
+}
+
 export function ImportFromURL(arg1, arg2) {
   return window['go']['main']['App']['ImportFromURL'](arg1, arg2);
 }
 
 export function ImportLink(arg1) {
   return window['go']['main']['App']['ImportLink'](arg1);
+}
+
+export function InstallUpdate() {
+  return window['go']['main']['App']['InstallUpdate']();
 }
 
 export function OpenConfigFile() {
