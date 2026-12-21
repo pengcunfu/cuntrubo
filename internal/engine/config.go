@@ -486,7 +486,7 @@ func DumpConfig(settings Settings, profiles []Profile) string {
 		return fmt.Sprintf("generate config failed: %v\n", err)
 	}
 	text := string(raw)
-	// 简易脱敏：把敏感字段的值替换为 ******
+	// 脱敏处理：把敏感字段的值替换为 ******
 	masked, err := maskConfigJSON(raw)
 	if err != nil {
 		return text

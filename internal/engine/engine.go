@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,7 +23,7 @@ import (
 )
 
 // Version 应用版本号。
-const Version = "0.1.4"
+const Version = "0.1.7"
 
 const maxLogLines = 1000
 
@@ -70,7 +73,7 @@ func (w *platformWriter) WriteMessage(level log.Level, message string) {
 	entry := LogEntry{
 		Time:  time.Now().Format("15:04:05"),
 		Level: levelName(level),
-		Msg:   message,
+		Msg:   strings.TrimSpace(stripANSI(message)),
 	}
 	w.mu.Lock()
 	w.lines = append(w.lines, entry)
@@ -96,6 +99,48 @@ func (w *platformWriter) clear() {
 	w.mu.Lock()
 	w.lines = nil
 	w.mu.Unlock()
+}
+
+// stripANSI 去掉日志文本中的 ANSI 转义序列（颜色、光标控制等），避免界面显示乱码。
+func stripANSI(s string) string {
+	if strings.IndexByte(s, 0x1b) < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0x1b && i+1 < len(s) {
+			switch s[i+1] {
+			case '[': // CSI：参数字节 + 终止字节（0x40-0x7E）
+				j := i + 2
+				for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
+					j++
+				}
+				if j < len(s) {
+					i = j
+					continue
+				}
+			case ']': // OSC：直到 BEL 或 ESC \
+				j := i + 2
+				for j < len(s) && s[j] != 0x07 && !(s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\') {
+					j++
+				}
+				if j < len(s) {
+					if s[j] == 0x07 {
+						i = j
+					} else {
+						i = j + 1
+					}
+					continue
+				}
+			default: // 其它两字节转义序列
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func levelName(level log.Level) string {
@@ -191,6 +236,8 @@ func (e *Engine) startLocked() (changed bool, err error) {
 	if err != nil {
 		return false, err
 	}
+	// 同步落盘一份完整配置，方便排查问题（写入失败不影响启动）
+	_ = os.WriteFile(e.ConfigPath(), raw, 0o600)
 	ctx := include.Context(context.Background())
 	options, err := sjson.UnmarshalExtendedContext[option.Options](ctx, raw)
 	if err != nil {
@@ -399,6 +446,24 @@ func (e *Engine) DelayTest(id string) (uint16, error) {
 	e.Results.Set(res)
 	_ = e.Results.Save()
 	return delay, nil
+}
+
+// ConfigPath 返回生成的 sing-box 配置文件路径。
+func (e *Engine) ConfigPath() string {
+	return filepath.Join(e.Store.Dir(), "config.json")
+}
+
+// WriteConfigFile 按当前设置与节点生成完整配置并写入配置文件，返回文件路径。
+func (e *Engine) WriteConfigFile() (string, error) {
+	raw, err := buildConfig(e.Store.Settings(), e.Store.Profiles(), e.LogOutput)
+	if err != nil {
+		return "", err
+	}
+	path := e.ConfigPath()
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 // ConfigJSON 返回当前生成的 sing-box 配置（脱敏）。

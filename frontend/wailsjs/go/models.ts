@@ -317,6 +317,7 @@ export namespace engine {
 	    }
 	}
 	export class TestProgress {
+	    mode: string;
 	    total: number;
 	    done: number;
 	    ok: number;
@@ -337,6 +338,7 @@ export namespace engine {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.mode = source["mode"];
 	        this.total = source["total"];
 	        this.done = source["done"];
 	        this.ok = source["ok"];

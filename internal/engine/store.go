@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -146,7 +147,7 @@ func (s *Store) load() error {
 	if s.settings.TestURL == "" {
 		s.settings.TestURL = DefaultSettings().TestURL
 	}
-	if s.settings.SpeedTestURL == "" {
+	if s.settings.SpeedTestURL == "" || s.settings.SpeedTestURL == legacySpeedTestURL {
 		s.settings.SpeedTestURL = DefaultSpeedTestURL
 	}
 	if s.settings.DelayTestConcurrency <= 0 {
@@ -270,6 +271,31 @@ func (s *Store) RemoveProfilesBySource(source string) error {
 		kept = append(kept, p)
 	}
 	s.profiles = kept
+	return s.saveProfilesLocked()
+}
+
+// RenameSourceProfiles 重命名某来源（订阅）的全部节点。
+func (s *Store) RenameSourceProfiles(oldSource, newSource string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if oldSource == newSource {
+		return nil
+	}
+	for _, p := range s.profiles {
+		if p.Source == newSource {
+			return errors.New("已存在同名订阅")
+		}
+	}
+	changed := false
+	for i := range s.profiles {
+		if s.profiles[i].Source == oldSource {
+			s.profiles[i].Source = newSource
+			changed = true
+		}
+	}
+	if !changed {
+		return os.ErrNotExist
+	}
 	return s.saveProfilesLocked()
 }
 

@@ -14,8 +14,12 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 )
 
-// DefaultSpeedTestURL 默认的下行测速地址（10MB 下载）。
-const DefaultSpeedTestURL = "https://speed.cloudflare.com/__down?bytes=10485760"
+// DefaultSpeedTestURL 默认的下行测速地址（5MB 下载）。
+// 测速最多持续 2 秒，实际流量以 2 秒内下载到的数据为准，该大小只作为上限。
+const DefaultSpeedTestURL = "https://speed.cloudflare.com/__down?bytes=5242880"
+
+// legacySpeedTestURL 旧版本的默认下行测速地址（10MB），加载旧配置时自动迁移。
+const legacySpeedTestURL = "https://speed.cloudflare.com/__down?bytes=10485760"
 
 const (
 	speedTestDuration = 2 * time.Second

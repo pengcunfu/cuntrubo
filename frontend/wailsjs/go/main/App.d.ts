@@ -13,8 +13,6 @@ export function CloseAllConnections():Promise<number>;
 
 export function CloseConnection(arg1:string):Promise<void>;
 
-export function GetConfig():Promise<string>;
-
 export function GetConnections():Promise<engine.ConnectionSnapshot>;
 
 export function GetLogs():Promise<Array<engine.LogEntry>>;
@@ -25,6 +23,8 @@ export function ImportFromURL(arg1:string,arg2:string):Promise<number>;
 
 export function ImportLink(arg1:string):Promise<number>;
 
+export function OpenConfigFile():Promise<void>;
+
 export function OpenDataDir():Promise<void>;
 
 export function Quit():Promise<void>;
@@ -34,6 +34,8 @@ export function RefreshSubscription(arg1:string,arg2:string):Promise<number>;
 export function RemoveProfile(arg1:string):Promise<void>;
 
 export function RemoveSource(arg1:string):Promise<void>;
+
+export function RenameSource(arg1:string,arg2:string):Promise<void>;
 
 export function ResetDirectDomains():Promise<void>;
 
@@ -56,6 +58,8 @@ export function StartProxy():Promise<void>;
 export function StopProxy():Promise<void>;
 
 export function TestAllDelays():Promise<Record<string, engine.TestResult>>;
+
+export function TestAllSpeeds():Promise<Record<string, engine.TestResult>>;
 
 export function TestDelay(arg1:string):Promise<number>;
 

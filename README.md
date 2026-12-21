@@ -1,6 +1,6 @@
 # cuntrubo
 
-基于 [sing-box](https://sing-box.sagernet.org/) 引擎的简易代理客户端，提供 Windows 桌面版（Wails）与 Linux 命令行版。
+基于 [sing-box](https://sing-box.sagernet.org/) 引擎的代理客户端，提供 Windows 桌面版（Wails）与 Linux 命令行版。
 
 - **桌面版**：Wails v2 + Vue 3，支持 Windows（WebView2）；界面内管理节点、订阅、模式、系统代理、日志、流量
 - **CLI 版**：单文件二进制，支持 Linux / Windows，前台或后台（daemon）运行，带控制端口实现热切换
@@ -219,7 +219,7 @@ DNS: 直连域名走 local，其余 DoH(1.1.1.1, 直连)
 - 每次启动/重载都按 `profiles.json + settings.json` 重新生成完整的 sing-box JSON 配置，再由 sing-box 官方扩展 JSON 解码器解析（校验完整）。
 - **节点热切换**不重建引擎：直接对运行中的 selector 出站调用 `SelectOutbound`，并写入 `cache.db` 持久化。
 - **模式切换**、**监听地址变更**、**节点增删**才重启引擎（`Reload`）。
-- 数据目录默认 `%AppData%\cuntrubo`（Windows）/ `~/.config/cuntrubo`（Linux）。
+- 数据目录默认 `<文档目录>/FNSoftware/CunTrubo`（Windows 为「文档」文件夹，如 `D:\Data\Documents\FNSoftware\CunTrubo`；Linux 为 `~/Documents/FNSoftware/CunTrubo`）。旧版本位于用户配置目录（`%AppData%\cuntrubo` / `~/.config/cuntrubo`）的数据会在首次启动时自动迁移。
 
 ## 五、常见问题
 

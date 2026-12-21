@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -85,14 +84,13 @@ func NewApp() (*App, error) {
 }
 
 func defaultDataDir() (string, error) {
-	if v := os.Getenv("CUNTRUBO_HOME"); v != "" {
-		return v, nil
-	}
-	base, err := os.UserConfigDir()
+	dir, err := engine.DefaultDataDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(base, "cuntrubo"), nil
+	// 旧版本数据在用户配置目录下，首次启动新版本时自动迁移到文档目录
+	_ = engine.MigrateLegacyDataDir(dir)
+	return dir, nil
 }
 
 func (a *App) startup(ctx context.Context) {
@@ -474,6 +472,15 @@ func (a *App) RemoveProfile(id string) error {
 	return nil
 }
 
+// RenameSource 重命名订阅来源（仅修改显示名称，不影响节点配置）。
+func (a *App) RenameSource(source, newName string) error {
+	newName = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(newName), "sub:"))
+	if newName == "" {
+		return errors.New("订阅名称不能为空")
+	}
+	return a.store.RenameSourceProfiles(source, "sub:"+newName)
+}
+
 // RemoveSource 删除某订阅来源的全部节点。
 func (a *App) RemoveSource(source string) error {
 	wasRunning := a.engine.Running()
@@ -545,9 +552,14 @@ func (a *App) TestSpeed(id string) (int64, error) {
 	return bps, err
 }
 
-// TestAllDelays 批量测速：全部节点做延迟 + 速度测试。会通过 test-progress 事件推送进度。
+// TestAllDelays 批量测延迟（仅延迟，不测下行速度）。会通过 test-progress 事件推送进度。
 func (a *App) TestAllDelays() (map[string]engine.TestResult, error) {
-	return a.engine.TestAll(nil)
+	return a.engine.TestDelaysWithProgress(nil)
+}
+
+// TestAllSpeeds 批量测下行速度（仅对已有可用延迟结果的节点）。会通过 test-progress 事件推送进度。
+func (a *App) TestAllSpeeds() (map[string]engine.TestResult, error) {
+	return a.engine.TestSpeedsWithProgress(nil)
 }
 
 // CancelTest 取消正在进行的批量测速。
@@ -606,9 +618,13 @@ func (a *App) ClearLogs() {
 	a.engine.ClearLogs()
 }
 
-// GetConfig 返回脱敏后的 sing-box 配置。
-func (a *App) GetConfig() string {
-	return a.engine.ConfigJSON()
+// OpenConfigFile 生成当前 sing-box 配置文件并在文件管理器中定位。
+func (a *App) OpenConfigFile() error {
+	path, err := a.engine.WriteConfigFile()
+	if err != nil {
+		return err
+	}
+	return revealInFileManager(path)
 }
 
 // OpenDataDir 在文件管理器中打开数据目录。

@@ -24,6 +24,7 @@ const (
 
 // TestProgress 是批量测速进度。
 type TestProgress struct {
+	Mode      string       `json:"mode"` // all / delay / speed
 	Total     int          `json:"total"`
 	Done      int          `json:"done"`
 	OK        int          `json:"ok"`
@@ -131,9 +132,31 @@ func runPool(ctx context.Context, n, concurrency int, fn func(i int)) {
 	wg.Wait()
 }
 
+// 批量测速模式。
+const (
+	TestModeAll   = "all"   // 延迟 + 下行速度
+	TestModeDelay = "delay" // 仅延迟
+	TestModeSpeed = "speed" // 仅下行速度
+)
+
 // TestAll 对全部（或指定）节点做批量测速：延迟 + 下行速度。
 // 返回本次测速的最终结果（按 id 索引）。
 func (e *Engine) TestAll(ids []string) (map[string]TestResult, error) {
+	return e.runTestBatch(ids, TestModeAll)
+}
+
+// TestDelaysWithProgress 对全部（或指定）节点仅做延迟测试（带进度回调）。
+func (e *Engine) TestDelaysWithProgress(ids []string) (map[string]TestResult, error) {
+	return e.runTestBatch(ids, TestModeDelay)
+}
+
+// TestSpeedsWithProgress 对全部（或指定）节点仅做下行速度测试（带进度回调）。
+// 只测已有可用延迟结果的节点；没有可用节点时返回错误。
+func (e *Engine) TestSpeedsWithProgress(ids []string) (map[string]TestResult, error) {
+	return e.runTestBatch(ids, TestModeSpeed)
+}
+
+func (e *Engine) runTestBatch(ids []string, mode string) (map[string]TestResult, error) {
 	r := e.testRunner()
 	e.mu.Lock()
 	running := e.instance != nil
@@ -142,6 +165,23 @@ func (e *Engine) TestAll(ids []string) (map[string]TestResult, error) {
 	if !running || obm == nil {
 		return nil, errors.New("请先启动代理")
 	}
+	if ids == nil {
+		for _, p := range e.Store.Sorted() {
+			ids = append(ids, p.ID)
+		}
+	}
+	if mode == TestModeSpeed {
+		eligible := make([]string, 0, len(ids))
+		for _, id := range ids {
+			if old, ok := e.Results.Get(id); ok && old.OK {
+				eligible = append(eligible, id)
+			}
+		}
+		if len(eligible) == 0 {
+			return nil, errors.New("没有可测速的节点，请先测延迟")
+		}
+		ids = eligible
+	}
 
 	r.mu.Lock()
 	if r.running {
@@ -149,12 +189,7 @@ func (e *Engine) TestAll(ids []string) (map[string]TestResult, error) {
 		return nil, errors.New("测速正在进行中")
 	}
 	r.running = true
-	if ids == nil {
-		for _, p := range e.Store.Sorted() {
-			ids = append(ids, p.ID)
-		}
-	}
-	r.progress = TestProgress{Total: len(ids), Running: true}
+	r.progress = TestProgress{Total: len(ids), Running: true, Mode: mode}
 	r.best = TestResult{}
 	r.mu.Unlock()
 
@@ -162,104 +197,138 @@ func (e *Engine) TestAll(ids []string) (map[string]TestResult, error) {
 	r.mu.Lock()
 	r.cancel = cancel
 	r.mu.Unlock()
+	defer cancel()
 
 	settings := e.Store.Settings()
 	testURL := settings.TestURL
-	speedURL := settings.SpeedTestURL
 	if testURL == "" {
 		testURL = "https://www.gstatic.com/generate_204"
 	}
+	speedURL := settings.SpeedTestURL
 	if speedURL == "" {
 		speedURL = DefaultSpeedTestURL
 	}
 	delayConc := testConcurrency(settings.DelayTestConcurrency, DefaultDelayTestConcurrency)
 	speedConc := testConcurrency(settings.SpeedTestConcurrency, DefaultSpeedTestConcurrency)
 
-	// 阶段一：高并发延迟测试。通过的节点记下 outbound 引用，进入阶段二。
-	passed := make([]string, 0, len(ids))
-	var passedMu sync.Mutex
-	runPool(ctx, len(ids), delayConc, func(i int) {
-		id := ids[i]
-		res := e.testDelayOne(ctx, obm, id, testURL)
-		e.Results.Set(res)
-
-		r.mu.Lock()
-		if res.OK {
-			r.progress.OK++
-			r.progress.Results = append(r.progress.Results, res)
-			r.progress.Current = id
-			if r.best.ID == "" || resBetter(res, r.best) {
-				r.best = res
-				r.progress.BestID = res.ID
-				r.progress.BestDelay = res.DelayMs
+	// 阶段一：高并发延迟测试（delay / all 模式）。通过的节点记下 ID，供 all 模式进入阶段二。
+	var passed []string
+	if mode == TestModeDelay || mode == TestModeAll {
+		passed = make([]string, 0, len(ids))
+		var passedMu sync.Mutex
+		runPool(ctx, len(ids), delayConc, func(i int) {
+			id := ids[i]
+			res := e.testDelayOne(ctx, obm, id, testURL)
+			if mode == TestModeDelay {
+				// 仅测延迟时保留历史速度数据
+				if old, ok := e.Results.Get(id); ok && old.SpeedBps > 0 {
+					res.SpeedBps = old.SpeedBps
+				}
 			}
-		} else {
-			r.progress.Failed++
-			r.progress.Current = id
-			r.progress.Results = append(r.progress.Results, res)
-		}
-		r.progress.Done++
-		hook, prog := r.onUpdate, r.snapshotLocked()
-		r.mu.Unlock()
-		if hook != nil {
-			hook(prog)
-		}
-		if res.OK {
-			passedMu.Lock()
-			passed = append(passed, id)
-			passedMu.Unlock()
-		}
-	})
-
-	// 阶段二：对延迟通过的节点并发测下行速度。
-	// 速度结果直接合并进已写入的 TestResult，并刷新最佳节点与进度。
-	speedResults := make(map[string]int64, len(passed))
-	runPool(ctx, len(passed), speedConc, func(i int) {
-		id := passed[i]
-		ob, ok := obm.Outbound(nodeTag(id))
-		if !ok {
-			return
-		}
-		sctx, scancel := context.WithTimeout(ctx, 12*time.Second)
-		bps, serr := speedTestVia(sctx, ob, speedURL, speedTestDuration, speedTestMaxBytes)
-		scancel()
-
-		if serr == nil {
-			res, _ := e.Results.Get(id)
-			res.SpeedBps = bps
 			e.Results.Set(res)
-			speedResults[id] = bps
+
 			r.mu.Lock()
-			r.progress.SpeedOK++
-			// 更新最佳节点：速度优先，其次延迟
-			if r.best.ID == "" || resBetter(res, r.best) {
-				r.best = res
-				r.progress.BestID = res.ID
-				r.progress.BestDelay = res.DelayMs
-				r.progress.BestSpeed = res.SpeedBps
+			if res.OK {
+				r.progress.OK++
+				if r.best.ID == "" || resBetter(res, r.best) {
+					r.best = res
+					r.progress.BestID = res.ID
+					r.progress.BestDelay = res.DelayMs
+				}
+			} else {
+				r.progress.Failed++
+			}
+			r.progress.Results = append(r.progress.Results, res)
+			r.progress.Current = id
+			r.progress.Done++
+			hook, prog := r.onUpdate, r.snapshotLocked()
+			r.mu.Unlock()
+			if hook != nil {
+				hook(prog)
+			}
+			if res.OK {
+				passedMu.Lock()
+				passed = append(passed, id)
+				passedMu.Unlock()
+			}
+		})
+	}
+
+	// 阶段二：并发测下行速度（speed / all 模式）。
+	// 速度结果直接合并进已写入的 TestResult，并刷新最佳节点与进度。
+	if mode == TestModeSpeed || mode == TestModeAll {
+		speedIDs := ids
+		if mode == TestModeAll {
+			speedIDs = passed
+		}
+		runPool(ctx, len(speedIDs), speedConc, func(i int) {
+			id := speedIDs[i]
+			ob, ok := obm.Outbound(nodeTag(id))
+			if !ok {
+				if mode == TestModeSpeed {
+					r.mu.Lock()
+					r.progress.Done++
+					r.progress.SpeedDone++
+					r.progress.Failed++
+					r.progress.Current = id
+					hook, prog := r.onUpdate, r.snapshotLocked()
+					r.mu.Unlock()
+					if hook != nil {
+						hook(prog)
+					}
+				}
+				return
+			}
+			sctx, scancel := context.WithTimeout(ctx, 12*time.Second)
+			bps, serr := speedTestVia(sctx, ob, speedURL, speedTestDuration, speedTestMaxBytes)
+			scancel()
+
+			res, _ := e.Results.Get(id)
+			res.ID = id
+			if serr == nil {
+				res.SpeedBps = bps
+				e.Results.Set(res)
+			}
+
+			r.mu.Lock()
+			if serr == nil {
+				r.progress.SpeedOK++
+				if mode == TestModeSpeed {
+					r.progress.OK++
+				}
+				// 更新最佳节点：速度优先，其次延迟
+				if r.best.ID == "" || resBetter(res, r.best) {
+					r.best = res
+					r.progress.BestID = res.ID
+					r.progress.BestDelay = res.DelayMs
+					r.progress.BestSpeed = res.SpeedBps
+				}
+			} else if mode == TestModeSpeed {
+				r.progress.Failed++
+			}
+			r.progress.SpeedDone++
+			if mode == TestModeSpeed {
+				r.progress.Done++
+				r.progress.Results = append(r.progress.Results, res)
+			}
+			r.progress.Current = id
+			hook, prog := r.onUpdate, r.snapshotLocked()
+			r.mu.Unlock()
+			if hook != nil {
+				hook(prog)
+			}
+		})
+
+		// all 模式：把阶段二的速度合并进阶段一的结果列表
+		if mode == TestModeAll {
+			r.mu.Lock()
+			for i := range r.progress.Results {
+				if latest, ok := e.Results.Get(r.progress.Results[i].ID); ok {
+					r.progress.Results[i].SpeedBps = latest.SpeedBps
+				}
 			}
 			r.mu.Unlock()
 		}
-
-		r.mu.Lock()
-		r.progress.SpeedDone++
-		r.progress.Current = id
-		hook, prog := r.onUpdate, r.snapshotLocked()
-		r.mu.Unlock()
-		if hook != nil {
-			hook(prog)
-		}
-	})
-
-	// 把阶段二的速度合并进最终结果列表
-	if len(speedResults) > 0 {
-		r.mu.Lock()
-		for i := range r.progress.Results {
-			if bps, ok := speedResults[r.progress.Results[i].ID]; ok {
-				r.progress.Results[i].SpeedBps = bps
-			}
-		}
-		r.mu.Unlock()
 	}
 
 	r.mu.Lock()
@@ -269,7 +338,6 @@ func (e *Engine) TestAll(ids []string) (map[string]TestResult, error) {
 	final.Results = append([]TestResult(nil), r.progress.Results...)
 	hook := r.onUpdate
 	r.mu.Unlock()
-	cancel()
 	if hook != nil {
 		hook(final)
 	}

@@ -23,7 +23,7 @@ import (
 const cliVersion = engine.Version
 
 func usage() {
-	fmt.Printf(`cuntrubo %s — 简易代理客户端（sing-box 引擎）
+	fmt.Printf(`cuntrubo %s — 基于 sing-box 引擎的代理客户端
 
 用法:
   cuntrubo-cli [run]                   启动代理（前台运行，Ctrl+C 退出）
@@ -50,7 +50,7 @@ func usage() {
   cuntrubo-cli version                 版本
 
 全局选项:
-  -d, --data-dir <目录>  数据目录（默认 ~/.config/cuntrubo，可用环境变量 CUNTRUBO_HOME）
+  -d, --data-dir <目录>  数据目录（默认 <文档>/FNSoftware/CunTrubo，可用环境变量 CUNTRUBO_HOME）
 `, cliVersion)
 }
 
@@ -161,18 +161,18 @@ func extractGlobalArgs(args []string) ([]string, string, error) {
 }
 
 func defaultDataDir() string {
-	if v := os.Getenv("CUNTRUBO_HOME"); v != "" {
-		return v
+	dir, err := engine.DefaultDataDir()
+	if err != nil {
+		// 与桌面端保持一致：文档目录不可用时退回用户配置目录
+		if base, err2 := os.UserConfigDir(); err2 == nil && base != "" {
+			dir = filepath.Join(base, "cuntrubo")
+		} else {
+			home, _ := os.UserHomeDir()
+			dir = filepath.Join(home, ".config", "cuntrubo")
+		}
 	}
-	// 与桌面端保持一致：Windows 为 %AppData%\cuntrubo，Linux 为 ~/.config/cuntrubo
-	if base, err := os.UserConfigDir(); err == nil && base != "" {
-		return filepath.Join(base, "cuntrubo")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		home = "."
-	}
-	return filepath.Join(home, ".config", "cuntrubo")
+	_ = engine.MigrateLegacyDataDir(dir)
+	return dir
 }
 
 func fatal(err error) {

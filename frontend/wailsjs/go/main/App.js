@@ -22,10 +22,6 @@ export function CloseConnection(arg1) {
   return window['go']['main']['App']['CloseConnection'](arg1);
 }
 
-export function GetConfig() {
-  return window['go']['main']['App']['GetConfig']();
-}
-
 export function GetConnections() {
   return window['go']['main']['App']['GetConnections']();
 }
@@ -46,6 +42,10 @@ export function ImportLink(arg1) {
   return window['go']['main']['App']['ImportLink'](arg1);
 }
 
+export function OpenConfigFile() {
+  return window['go']['main']['App']['OpenConfigFile']();
+}
+
 export function OpenDataDir() {
   return window['go']['main']['App']['OpenDataDir']();
 }
@@ -64,6 +64,10 @@ export function RemoveProfile(arg1) {
 
 export function RemoveSource(arg1) {
   return window['go']['main']['App']['RemoveSource'](arg1);
+}
+
+export function RenameSource(arg1, arg2) {
+  return window['go']['main']['App']['RenameSource'](arg1, arg2);
 }
 
 export function ResetDirectDomains() {
@@ -108,6 +112,10 @@ export function StopProxy() {
 
 export function TestAllDelays() {
   return window['go']['main']['App']['TestAllDelays']();
+}
+
+export function TestAllSpeeds() {
+  return window['go']['main']['App']['TestAllSpeeds']();
 }
 
 export function TestDelay(arg1) {

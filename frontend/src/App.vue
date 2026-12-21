@@ -10,9 +10,9 @@ const logs = ref([])
 const testProgress = ref(null) // 批量测速进度
 const tabs = [
   { key: 'nodes', label: '节点', icon: 'ri-server-line' },
+  { key: 'conns', label: '连接', icon: 'ri-link' },
   { key: 'sub', label: '订阅 / 导入', icon: 'ri-rss-line' },
   { key: 'rules', label: '规则', icon: 'ri-route-line' },
-  { key: 'config', label: '配置', icon: 'ri-code-s-slash-line' },
   { key: 'settings', label: '设置', icon: 'ri-settings-3-line' },
   { key: 'logs', label: '日志', icon: 'ri-file-list-3-line' },
   { key: 'about', label: '关于', icon: 'ri-information-line' },
@@ -83,10 +83,13 @@ const selectedId = computed(() => state.value?.status?.selected || '')
 const totalCount = computed(() => state.value?.total ?? profiles.value.length)
 const testing = computed(() => !!testProgress.value?.running)
 const autoSwitchOn = computed(() => !!settings.value.auto_switch_best)
-// 两级进度：延迟阶段按 Done/Total 折算 0~60%，下行阶段按 SpeedDone/OK 折算 60~100%
+// 进度条：单独延迟/测速按 Done/Total 折算；组合模式延迟阶段 0~60%、下行阶段 60~100%
 const testProgressWidth = computed(() => {
   const p = testProgress.value
   if (!p || !p.total) return 0
+  if (p.mode === 'delay' || p.mode === 'speed') {
+    return Math.min(p.done / p.total, 1) * 100
+  }
   const delayPart = Math.min(p.done / p.total, 1) * 60
   const okCount = p.ok || 0
   const speedPart = okCount ? Math.min((p.speed_done || 0) / okCount, 1) * 40 : 0
@@ -207,13 +210,26 @@ async function testSpeedOne(p) {
   await refresh()
 }
 
-async function testAll() {
+async function testAllDelays() {
   if (!running.value) return notify('请先启动代理', 'warn')
   if (testing.value) return
-  testProgress.value = { total: totalCount.value, done: 0, ok: 0, failed: 0, speed_done: 0, speed_ok: 0, running: true, results: [] }
+  testProgress.value = { total: totalCount.value, done: 0, ok: 0, failed: 0, speed_done: 0, speed_ok: 0, mode: 'delay', running: true, results: [] }
   try {
     await api.TestAllDelays()
-    notify('测速完成')
+    notify('延迟测速完成')
+  } catch (e) {
+    notify(String(e), 'error')
+  } finally {
+    await refresh()
+  }
+}
+async function testAllSpeeds() {
+  if (!running.value) return notify('请先启动代理', 'warn')
+  if (testing.value) return
+  testProgress.value = { total: 0, done: 0, ok: 0, failed: 0, speed_done: 0, speed_ok: 0, mode: 'speed', running: true, results: [] }
+  try {
+    await api.TestAllSpeeds()
+    notify('下行测速完成')
   } catch (e) {
     notify(String(e), 'error')
   } finally {
@@ -388,6 +404,29 @@ const sources = computed(() => {
   }
   return [...m].map(([source, count]) => ({ source, count, name: source.replace(/^sub:/, '') }))
 })
+const editingSource = ref('')
+const editingSourceName = ref('')
+function startRenameSource(s) {
+  editingSource.value = s.source
+  editingSourceName.value = s.name
+  nextTick(() => {
+    const el = document.querySelector('.source-rename-input')
+    if (el) { el.focus(); el.select() }
+  })
+}
+async function commitRenameSource(s) {
+  if (editingSource.value !== s.source) return
+  const name = editingSourceName.value.trim()
+  editingSource.value = ''
+  if (!name || name === s.name) return
+  try {
+    await api.RenameSource(s.source, name)
+    notify('订阅已重命名')
+    await refresh()
+  } catch (e) {
+    notify(String(e), 'error')
+  }
+}
 async function removeSource(s) {
   if (!confirm(`确定删除订阅「${s.name}」下的 ${s.count} 个节点？`)) return
   try {
@@ -422,6 +461,11 @@ const rulesSaving = ref(false)
 function syncRulesForm() {
   rulesDirectText.value = (settings.value.direct_domains || []).join('\n')
 }
+const routeModes = [
+  { key: 'rule', label: '规则', desc: '规则模式：国内域名与私有地址直连，其余流量走当前节点' },
+  { key: 'global', label: '全局', desc: '全局模式：除私有地址外全部流量走当前节点' },
+  { key: 'direct', label: '直连', desc: '直连模式：全部流量直连，不使用节点' },
+]
 async function setMode(mode) {
   if (status.value.mode === mode) return
   try {
@@ -463,7 +507,8 @@ function switchTab(key) {
   tab.value = key
   if (key === 'settings') syncSettingsForm()
   if (key === 'rules') syncRulesForm()
-  if (key === 'config') refreshConfig()
+  if (key === 'conns') openConnections()
+  else stopConnTimer()
 }
 onMounted(async () => {
   await refresh()
@@ -479,7 +524,7 @@ const about = computed(() => {
     version: v,
     core: state.value?.core_version || '-',
     dataDir: state.value?.data_dir || '-',
-    desc: '基于 sing-box 引擎的简易代理客户端，支持 VLESS / VMess / Trojan / Shadowsocks / Hysteria2 / TUIC / AnyTLS 等协议。',
+    desc: '基于 sing-box 引擎的代理客户端。',
   }
 })
 function copyText(text) {
@@ -519,18 +564,15 @@ async function refreshLogs() {
   try { logs.value = await api.GetLogs() } catch (_) {}
 }
 
-// ---------- 配置页 ----------
-const configText = ref('')
-async function refreshConfig() {
+async function openConfigFile() {
   try {
-    configText.value = await api.GetConfig()
+    await api.OpenConfigFile()
   } catch (e) {
-    notify('读取配置失败: ' + e, 'error')
+    notify('打开配置文件失败: ' + e, 'error')
   }
 }
 
 // ---------- 连接详情 ----------
-const showConnections = ref(false)
 const connTab = ref('active') // active / closed
 const connSnapshot = ref({ active: [], closed: [] })
 const connLoading = ref(false)
@@ -545,6 +587,7 @@ async function refreshConnections() {
     connSnapshot.value = await api.GetConnections()
   } catch (e) {
     // 代理暂停时静默
+    if (!running.value) connSnapshot.value = { active: [], closed: [] }
   }
 }
 async function openConnections() {
@@ -553,15 +596,13 @@ async function openConnections() {
   connLoading.value = true
   await refreshConnections()
   connLoading.value = false
-  showConnections.value = true
   if (!connTimer) {
     connTimer = setInterval(() => {
-      if (showConnections.value) refreshConnections()
+      if (tab.value === 'conns') refreshConnections()
     }, 1000)
   }
 }
-function closeConnections() {
-  showConnections.value = false
+function stopConnTimer() {
   if (connTimer) {
     clearInterval(connTimer)
     connTimer = null
@@ -838,6 +879,7 @@ function isInvalid(p) {
   <div v-if="!state" class="loading">加载中…</div>
 
   <div v-else class="layout">
+    <div class="layout-body">
     <!-- 侧栏 -->
     <aside class="sidebar">
       <nav class="nav">
@@ -847,9 +889,25 @@ function isInvalid(p) {
             <span class="nav-label">{{ t.label }}</span>
           </span>
           <span v-if="t.key === 'nodes'" class="badge">{{ profiles.length }}</span>
+          <span v-else-if="t.key === 'conns' && running && status.traffic?.connections" class="badge">{{ status.traffic.connections }}</span>
         </button>
       </nav>
-      <div class="side-foot" @click="switchTab('about')" title="关于 cuntrubo">v{{ state.version }}</div>
+      <div class="sidebar-foot">
+        <button v-if="running" class="side-proxy danger" :disabled="busy" @click="toggleProxy">停止代理</button>
+        <button v-else class="side-proxy primary" :disabled="busy" @click="toggleProxy">启动代理</button>
+        <label class="side-git" :title="state.git_proxy ? 'git config --global → ' + state.git_proxy_url : 'git config --global http.proxy / https.proxy'">
+          <span>Git 代理</span>
+          <input type="checkbox" class="switch" :checked="settings.git_proxy" @change="toggleGitProxy">
+        </label>
+        <div class="side-row">
+          <button v-if="running" class="side-conn" :class="{ active: tab === 'conns' }" @click="switchTab('conns')" title="查看连接详情">
+            <i class="ri-link"></i>连接 {{ status.traffic?.connections || 0 }} <span class="chev">›</span>
+          </button>
+          <button class="side-theme" :title="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'" @click="toggleTheme">
+            <i :class="theme === 'dark' ? 'ri-sun-line' : 'ri-moon-line'"></i>
+          </button>
+        </div>
+      </div>
     </aside>
 
     <!-- 主区域 -->
@@ -898,7 +956,17 @@ function isInvalid(p) {
             <div class="tool-spacer"></div>
             <template v-if="testing">
               <span class="test-progress">
-                <template v-if="testProgress.done < testProgress.total">
+                <template v-if="testProgress.mode === 'delay'">
+                  延迟测速 {{ testProgress.done }}/{{ testProgress.total }}
+                  <span class="tp-ok">✓{{ testProgress.ok }}</span>
+                  <span class="tp-fail">✗{{ testProgress.failed }}</span>
+                </template>
+                <template v-else-if="testProgress.mode === 'speed'">
+                  下行测速 {{ testProgress.done }}/{{ testProgress.total }}
+                  <span class="tp-ok">✓{{ testProgress.speed_ok }}</span>
+                  <span class="tp-fail">✗{{ testProgress.failed }}</span>
+                </template>
+                <template v-else-if="testProgress.done < testProgress.total">
                   延迟测速 {{ testProgress.done }}/{{ testProgress.total }}
                   <span class="tp-ok">✓{{ testProgress.ok }}</span>
                   <span class="tp-fail">✗{{ testProgress.failed }}</span>
@@ -910,11 +978,19 @@ function isInvalid(p) {
               </span>
               <button class="small ghost danger" @click="cancelTest">停止</button>
             </template>
-            <button v-else class="small" :disabled="!running || busy" @click="testAll" title="延迟 + 下行速度测试全部节点">全部测速</button>
+            <template v-else>
+              <button class="small" :disabled="!running || busy" @click="testAllDelays" title="仅测试全部节点的延迟，不下载测速数据">测延迟</button>
+              <button class="small" :disabled="!running || busy" @click="testAllSpeeds" title="仅对已有可用延迟结果的节点测试下行速度">测速</button>
+            </template>
+            <div class="mode-seg" title="路由模式">
+              <button v-for="m in routeModes" :key="m.key" :class="{ active: status.mode === m.key }" :title="m.desc" @click="setMode(m.key)">{{ m.label }}</button>
+            </div>
           </div>
 
-          <div v-if="regionStats.length > 1 || protocolStats.length > 1" class="filter-row">
+          <div class="nodes-body">
+          <aside v-if="regionStats.length > 1 || protocolStats.length > 1" class="filter-col">
             <div v-if="regionStats.length > 1" class="fchips">
+              <div class="fchips-title">地域</div>
               <button class="fchip" :class="{ active: filterRegion === 'all' }" @click="filterRegion = 'all'">
                 全部 <i>{{ profiles.length }}</i>
               </button>
@@ -924,14 +1000,16 @@ function isInvalid(p) {
               </button>
             </div>
             <div v-if="protocolStats.length > 1" class="fchips proto">
+              <div class="fchips-title">协议</div>
               <button class="fchip" :class="{ active: filterProtocol === 'all' }" @click="filterProtocol = 'all'">全部协议</button>
               <button v-for="p in protocolStats" :key="p.type" class="fchip"
                       :class="{ active: filterProtocol === p.type }" @click="filterProtocol = p.type">
                 {{ p.label }} <i>{{ p.count }}</i>
               </button>
             </div>
-          </div>
+          </aside>
 
+          <div class="nodes-main">
           <div v-if="testing" class="progress-bar">
             <div class="progress-fill" :style="{ width: testProgressWidth + '%' }"></div>
           </div>
@@ -1023,6 +1101,88 @@ function isInvalid(p) {
               </div>
             </template>
           </div>
+          </div>
+          </div>
+        </section>
+
+        <!-- 连接页 -->
+        <section v-if="tab === 'conns'" class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              连接
+              <span class="muted">{{ running ? '活动 ' + connCount + ' 条' : '代理未运行' }}</span>
+            </div>
+            <div class="row gap">
+              <button v-if="connTab === 'active' && connCount" class="small ghost danger" @click="disconnectAll">断开全部</button>
+            </div>
+          </div>
+          <div class="conn-tabs">
+            <button class="conn-tab" :class="{ active: connTab === 'active' }" @click="connTab = 'active'">
+              活动连接 <span class="conn-tab-badge">{{ connSnapshot?.active?.length || 0 }}</span>
+            </button>
+            <button class="conn-tab" :class="{ active: connTab === 'closed' }" @click="connTab = 'closed'">
+              最近关闭 <span class="conn-tab-badge">{{ connSnapshot?.closed?.length || 0 }}</span>
+            </button>
+            <div class="tool-spacer"></div>
+            <span class="muted">每秒自动刷新</span>
+          </div>
+          <div class="conn-body">
+            <div v-if="connLoading" class="muted conn-empty">加载中…</div>
+            <div v-else-if="!running && connList.length === 0" class="conn-empty muted">代理未运行，启动后可查看连接</div>
+            <div v-else-if="connList.length === 0" class="conn-empty muted">
+              {{ connTab === 'active' ? '当前没有活动连接' : '没有最近关闭的连接' }}
+            </div>
+
+            <div v-for="c in connList" :key="c.id" class="conn-row" :class="{ open: connExpanded[c.id] }">
+              <div class="conn-summary" @click="toggleConnExpand(c.id)">
+                <span class="conn-net" :class="netClass(c.network)">{{ (c.network || 'tcp').toUpperCase() }}</span>
+                <div class="conn-main">
+                  <div class="conn-host-line">
+                    <span class="conn-host" :title="c.destination">{{ c.destination || '—' }}</span>
+                    <span v-if="c.protocol" class="meta-tag">{{ c.protocol }}</span>
+                  </div>
+                  <div class="conn-sub">
+                    <span class="conn-chain" :title="c.chain?.join(' → ')">{{ (c.chain_names?.length ? c.chain_names : [c.outbound_name || c.outbound]).join(' → ') }}</span>
+                    <span class="conn-sep">·</span>
+                    <span>{{ c.source || '—' }}</span>
+                  </div>
+                </div>
+                <div class="conn-stats">
+                  <span class="conn-stat up" title="上传">↑ {{ fmtBytes(c.upload) }}</span>
+                  <span class="conn-stat down" title="下载">↓ {{ fmtBytes(c.download) }}</span>
+                  <span class="conn-stat dur" :title="c.state === 'closed' ? '持续时长' : '已持续'">{{ fmtDuration(c.duration_ms) }}</span>
+                </div>
+                <span class="conn-chev">{{ connExpanded[c.id] ? '▾' : '▸' }}</span>
+                <button v-if="c.state === 'active'" class="small ghost danger conn-kill" title="断开此连接" @click.stop="disconnectOne(c)">断开</button>
+              </div>
+
+              <div v-if="connExpanded[c.id]" class="conn-detail">
+                <div class="conn-grid">
+                  <div class="cd-item"><span>目标</span><b>{{ c.destination || '—' }}</b></div>
+                  <div class="cd-item"><span>域名</span><b>{{ c.domain || '—' }}</b></div>
+                  <div class="cd-item"><span>目标 IP</span><b>{{ c.destination_ip || '—' }}</b></div>
+                  <div class="cd-item"><span>端口</span><b>{{ c.port || '—' }}</b></div>
+                  <div class="cd-item"><span>来源</span><b>{{ c.source || '—' }}</b></div>
+                  <div class="cd-item"><span>来源 IP</span><b>{{ c.source_ip || '—' }}</b></div>
+                  <div class="cd-item"><span>来源端口</span><b>{{ c.source_port || '—' }}</b></div>
+                  <div class="cd-item"><span>网络</span><b>{{ (c.network || 'tcp').toUpperCase() }}</b></div>
+                  <div class="cd-item"><span>入站</span><b>{{ c.inbound_type }}{{ c.inbound ? ' / ' + c.inbound : '' }}</b></div>
+                  <div class="cd-item"><span>嗅探协议</span><b>{{ c.protocol || '—' }}</b></div>
+                  <div class="cd-item"><span>出站</span><b>{{ c.outbound_name || c.outbound || '—' }}<template v-if="c.outbound_type"> ({{ c.outbound_type }})</template></b></div>
+                  <div class="cd-item"><span>出站链</span><b>{{ (c.chain_names?.length ? c.chain_names : c.chain)?.join(' → ') || '—' }}</b></div>
+                  <div class="cd-item wide"><span>匹配规则</span><b class="mono">{{ c.rule || '—' }}</b></div>
+                  <div class="cd-item wide" v-if="c.action"><span>规则动作</span><b class="mono">{{ c.action }}</b></div>
+                  <div class="cd-item" v-if="c.process"><span>进程</span><b>{{ c.process }}</b></div>
+                  <div class="cd-item"><span>上传</span><b>{{ fmtBytes(c.upload) }} ({{ c.upload }} B)</b></div>
+                  <div class="cd-item"><span>下载</span><b>{{ fmtBytes(c.download) }} ({{ c.download }} B)</b></div>
+                  <div class="cd-item"><span>持续时长</span><b>{{ fmtDuration(c.duration_ms) }}</b></div>
+                  <div class="cd-item"><span>开始时间</span><b>{{ fmtDateTime(c.created_at) }}</b></div>
+                  <div class="cd-item" v-if="c.closed_at"><span>关闭时间</span><b>{{ fmtDateTime(c.closed_at) }}</b></div>
+                  <div class="cd-item wide"><span>连接 ID</span><b class="mono">{{ c.id }}</b></div>
+                </div>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- 订阅页 -->
@@ -1048,11 +1208,20 @@ function isInvalid(p) {
           <div v-if="sources.length" class="card">
             <div class="card-title">已导入的订阅</div>
             <div v-for="s in sources" :key="s.source" class="source-row">
-              <div>
-                <div>{{ s.name }}</div>
+              <div class="source-info">
+                <template v-if="editingSource === s.source">
+                  <input v-model="editingSourceName" class="source-rename-input"
+                         @keyup.enter="commitRenameSource(s)"
+                         @keyup.esc="editingSource = ''"
+                         @blur="commitRenameSource(s)">
+                </template>
+                <div v-else class="source-name" @dblclick="startRenameSource(s)" title="双击重命名">{{ s.name }}</div>
                 <div class="muted">{{ s.count }} 个节点</div>
               </div>
-              <button class="small ghost danger" @click="removeSource(s)">移除</button>
+              <div class="row gap">
+                <button class="small ghost icon-btn" @click="startRenameSource(s)" title="重命名"><i class="ri-edit-line"></i></button>
+                <button class="small ghost danger" @click="removeSource(s)">移除</button>
+              </div>
             </div>
           </div>
 
@@ -1076,24 +1245,6 @@ anytls://密码@host:443?…"></textarea>
         <!-- 设置页 -->
         <section v-if="tab === 'settings' && settingsForm" class="panel scroll">
           <div class="card">
-            <div class="card-title">路由模式</div>
-            <div class="rule-modes">
-              <button class="rule-mode" :class="{ active: status.mode === 'rule' }" @click="setMode('rule')">
-                <b>规则模式</b>
-                <span>国内域名与私有地址直连，其余流量走当前节点</span>
-              </button>
-              <button class="rule-mode" :class="{ active: status.mode === 'global' }" @click="setMode('global')">
-                <b>全局模式</b>
-                <span>除私有地址外全部流量走当前节点</span>
-              </button>
-              <button class="rule-mode" :class="{ active: status.mode === 'direct' }" @click="setMode('direct')">
-                <b>直连模式</b>
-                <span>全部流量直连，不使用节点</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="card">
             <div class="card-title">基础设置</div>
             <div class="form-grid">
               <div class="field">
@@ -1115,7 +1266,7 @@ anytls://密码@host:443?…"></textarea>
               </div>
               <div class="field">
                 <label>下行测速 URL</label>
-                <input v-model="settingsForm.speed_test_url" placeholder="https://speed.cloudflare.com/__down?bytes=10485760">
+                <input v-model="settingsForm.speed_test_url" placeholder="https://speed.cloudflare.com/__down?bytes=5242880">
               </div>
               <div class="field">
                 <label>自动切换巡检间隔（分钟）</label>
@@ -1160,6 +1311,7 @@ anytls://密码@host:443?…"></textarea>
             <button class="primary" @click="saveSettings">保存设置</button>
             <button class="ghost" @click="syncSettingsForm">重置</button>
             <button class="ghost" @click="api.OpenDataDir()">打开数据目录</button>
+            <button class="ghost" @click="openConfigFile" title="生成当前 sing-box 配置并在文件管理器中定位">打开配置文件位置</button>
           </div>
         </section>
 
@@ -1178,24 +1330,6 @@ anytls://密码@host:443?…"></textarea>
               <button class="ghost" :disabled="rulesSaving" @click="resetDirectDomains">恢复默认</button>
               <button class="ghost" :disabled="rulesSaving" @click="syncRulesForm">重置</button>
             </div>
-          </div>
-        </section>
-
-        <!-- 配置页 -->
-        <section v-if="tab === 'config'" class="panel">
-          <div class="panel-head">
-            <div class="panel-title">
-              配置
-              <span class="muted">sing-box 配置（已脱敏）</span>
-            </div>
-            <div class="row gap">
-              <button class="small" @click="refreshConfig">刷新</button>
-              <button class="small ghost" :disabled="!configText" @click="copyText(configText)">复制</button>
-            </div>
-          </div>
-          <div class="config-box">
-            <pre class="config-pre">{{ configText }}</pre>
-            <div v-if="!configText" class="muted" style="padding:20px">暂无配置</div>
           </div>
         </section>
 
@@ -1272,48 +1406,25 @@ anytls://密码@host:443?…"></textarea>
           </div>
         </section>
     </main>
+    </div>
 
-    <!-- 右侧信息栏（仅节点页显示） -->
-    <aside v-if="tab === 'nodes'" class="rightbar">
-      <div class="side-card status-card">
-        <div class="status-top">
-          <div class="chip" :class="{ on: running }">
-            <span class="dot"></span>{{ running ? '运行中' : '已停止' }}
-          </div>
-          <button class="ghost small icon-btn" :title="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'" @click="toggleTheme">
-            <i :class="theme === 'dark' ? 'ri-sun-line' : 'ri-moon-line'"></i>
-          </button>
-        </div>
-        <div v-if="running" class="rate-row">
-          <div class="chip rate">↑ {{ fmtRate(status.traffic?.up_rate) }}</div>
-          <div class="chip rate">↓ {{ fmtRate(status.traffic?.down_rate) }}</div>
-        </div>
-        <button v-if="running" class="chip chip-btn conn-btn" @click="openConnections" title="查看连接详情">
-          连接 {{ status.traffic?.connections || 0 }} <span class="chev">›</span>
-        </button>
-        <div class="kv first"><span>混合代理</span><b>{{ settings.listen_addr }}</b></div>
-        <div class="kv"><span>当前节点</span><b>{{ status.selected_name || '自动' }}</b></div>
-        <div class="kv"><span>模式</span><b>{{ status.mode }}</b></div>
-        <div class="kv"><span>累计流量</span><b>↑{{ fmtBytes(status.traffic?.up_total) }} ↓{{ fmtBytes(status.traffic?.down_total) }}</b></div>
-      </div>
-
-      <div class="side-actions">
-        <button v-if="running" class="danger small" :disabled="busy" @click="toggleProxy">停止代理</button>
-        <button v-else class="primary small" :disabled="busy" @click="toggleProxy">启动代理</button>
-      </div>
-
-      <div class="side-card">
-        <div class="side-title">Git 代理</div>
-        <label class="switch-row">
-          <span>{{ settings.git_proxy ? '已开启' : '已关闭' }}</span>
-          <input type="checkbox" class="switch" :checked="settings.git_proxy" @change="toggleGitProxy">
-        </label>
-        <div class="hint">
-          <template v-if="state.git_proxy">git config --global → {{ state.git_proxy_url }}</template>
-          <template v-else>git config --global http.proxy / https.proxy</template>
-        </div>
-      </div>
-    </aside>
+    <!-- 底部状态条 -->
+    <footer class="statusbar">
+      <button class="sb-btn sb-ver" @click="switchTab('about')" title="关于 cuntrubo">v{{ state.version }}</button>
+      <span class="sb-sep"></span>
+      <span class="sb-status" :class="{ on: running }">
+        <span class="dot"></span>{{ running ? '运行中' : '已停止' }}
+      </span>
+      <span v-if="running" class="sb-rates">
+        <span>↑ {{ fmtRate(status.traffic?.up_rate) }}</span>
+        <span>↓ {{ fmtRate(status.traffic?.down_rate) }}</span>
+      </span>
+      <span class="sb-spacer"></span>
+      <span class="sb-kv"><i>混合代理</i><b>{{ settings.listen_addr }}</b></span>
+      <span class="sb-kv"><i>当前节点</i><b>{{ status.selected_name || '自动' }}</b></span>
+      <span class="sb-kv"><i>模式</i><b>{{ status.mode }}</b></span>
+      <span class="sb-kv"><i>累计流量</i><b>↑{{ fmtBytes(status.traffic?.up_total) }} ↓{{ fmtBytes(status.traffic?.down_total) }}</b></span>
+    </footer>
 
     <!-- 节点编辑弹窗 -->
     <div v-if="showEditor" class="modal-mask" @click.self="showEditor = false">
@@ -1476,88 +1587,6 @@ anytls://密码@host:443?…"></textarea>
       </div>
     </div>
 
-    <!-- 连接详情弹窗 -->
-    <div v-if="showConnections" class="modal-mask" @click.self="closeConnections">
-      <div class="modal xl">
-        <div class="modal-head">
-          <div class="conn-head">
-            <span>连接详情</span>
-            <span class="conn-head-count" v-if="connCount">活动 {{ connCount }} 条</span>
-          </div>
-          <div class="row gap">
-            <button v-if="connTab === 'active' && connCount" class="small ghost danger" @click="disconnectAll">断开全部</button>
-            <button class="small ghost" @click="closeConnections">✕</button>
-          </div>
-        </div>
-        <div class="conn-tabs">
-          <button class="conn-tab" :class="{ active: connTab === 'active' }" @click="connTab = 'active'">
-            活动连接 <span class="conn-tab-badge">{{ connSnapshot?.active?.length || 0 }}</span>
-          </button>
-          <button class="conn-tab" :class="{ active: connTab === 'closed' }" @click="connTab = 'closed'">
-            最近关闭 <span class="conn-tab-badge">{{ connSnapshot?.closed?.length || 0 }}</span>
-          </button>
-          <div class="tool-spacer"></div>
-          <span class="muted">每秒自动刷新</span>
-        </div>
-        <div class="modal-body conn-body">
-          <div v-if="connLoading" class="muted conn-empty">加载中…</div>
-          <div v-else-if="connList.length === 0" class="conn-empty muted">
-            {{ connTab === 'active' ? '当前没有活动连接' : '没有最近关闭的连接' }}
-          </div>
-
-          <div v-for="c in connList" :key="c.id" class="conn-row" :class="{ open: connExpanded[c.id] }">
-            <div class="conn-summary" @click="toggleConnExpand(c.id)">
-              <span class="conn-net" :class="netClass(c.network)">{{ (c.network || 'tcp').toUpperCase() }}</span>
-              <div class="conn-main">
-                <div class="conn-host-line">
-                  <span class="conn-host" :title="c.destination">{{ c.destination || '—' }}</span>
-                  <span v-if="c.protocol" class="meta-tag">{{ c.protocol }}</span>
-                </div>
-                <div class="conn-sub">
-                  <span class="conn-chain" :title="c.chain?.join(' → ')">{{ (c.chain_names?.length ? c.chain_names : [c.outbound_name || c.outbound]).join(' → ') }}</span>
-                  <span class="conn-sep">·</span>
-                  <span>{{ c.source || '—' }}</span>
-                </div>
-              </div>
-              <div class="conn-stats">
-                <span class="conn-stat up" title="上传">↑ {{ fmtBytes(c.upload) }}</span>
-                <span class="conn-stat down" title="下载">↓ {{ fmtBytes(c.download) }}</span>
-                <span class="conn-stat dur" :title="c.state === 'closed' ? '持续时长' : '已持续'">{{ fmtDuration(c.duration_ms) }}</span>
-              </div>
-              <span class="conn-chev">{{ connExpanded[c.id] ? '▾' : '▸' }}</span>
-              <button v-if="c.state === 'active'" class="small ghost danger conn-kill" title="断开此连接" @click.stop="disconnectOne(c)">断开</button>
-            </div>
-
-            <div v-if="connExpanded[c.id]" class="conn-detail">
-              <div class="conn-grid">
-                <div class="cd-item"><span>目标</span><b>{{ c.destination || '—' }}</b></div>
-                <div class="cd-item"><span>域名</span><b>{{ c.domain || '—' }}</b></div>
-                <div class="cd-item"><span>目标 IP</span><b>{{ c.destination_ip || '—' }}</b></div>
-                <div class="cd-item"><span>端口</span><b>{{ c.port || '—' }}</b></div>
-                <div class="cd-item"><span>来源</span><b>{{ c.source || '—' }}</b></div>
-                <div class="cd-item"><span>来源 IP</span><b>{{ c.source_ip || '—' }}</b></div>
-                <div class="cd-item"><span>来源端口</span><b>{{ c.source_port || '—' }}</b></div>
-                <div class="cd-item"><span>网络</span><b>{{ (c.network || 'tcp').toUpperCase() }}</b></div>
-                <div class="cd-item"><span>入站</span><b>{{ c.inbound_type }}{{ c.inbound ? ' / ' + c.inbound : '' }}</b></div>
-                <div class="cd-item"><span>嗅探协议</span><b>{{ c.protocol || '—' }}</b></div>
-                <div class="cd-item"><span>出站</span><b>{{ c.outbound_name || c.outbound || '—' }}<template v-if="c.outbound_type"> ({{ c.outbound_type }})</template></b></div>
-                <div class="cd-item"><span>出站链</span><b>{{ (c.chain_names?.length ? c.chain_names : c.chain)?.join(' → ') || '—' }}</b></div>
-                <div class="cd-item wide"><span>匹配规则</span><b class="mono">{{ c.rule || '—' }}</b></div>
-                <div class="cd-item wide" v-if="c.action"><span>规则动作</span><b class="mono">{{ c.action }}</b></div>
-                <div class="cd-item" v-if="c.process"><span>进程</span><b>{{ c.process }}</b></div>
-                <div class="cd-item"><span>上传</span><b>{{ fmtBytes(c.upload) }} ({{ c.upload }} B)</b></div>
-                <div class="cd-item"><span>下载</span><b>{{ fmtBytes(c.download) }} ({{ c.download }} B)</b></div>
-                <div class="cd-item"><span>持续时长</span><b>{{ fmtDuration(c.duration_ms) }}</b></div>
-                <div class="cd-item"><span>开始时间</span><b>{{ fmtDateTime(c.created_at) }}</b></div>
-                <div class="cd-item" v-if="c.closed_at"><span>关闭时间</span><b>{{ fmtDateTime(c.closed_at) }}</b></div>
-                <div class="cd-item wide"><span>连接 ID</span><b class="mono">{{ c.id }}</b></div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
     <!-- Toast -->
     <transition name="toast">
       <div v-if="toast" class="toast" :class="'toast-' + toast.type">{{ toast.msg }}</div>
@@ -1568,44 +1597,83 @@ anytls://密码@host:443?…"></textarea>
 <style scoped>
 .loading { height: 100%; display: flex; align-items: center; justify-content: center; color: var(--text-2); }
 
-.layout { height: 100%; display: flex; }
+.layout { height: 100%; display: flex; flex-direction: column; }
+.layout-body { flex: 1; min-height: 0; display: flex; }
 
-/* 状态卡 */
-.status-card { display: flex; flex-direction: column; }
-.status-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
-.rate-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-.rate-row .chip { flex: 1; justify-content: center; }
-.conn-btn { width: 100%; justify-content: center; margin-bottom: 8px; }
-.kv.first { border-top: 1px solid var(--border); margin-top: 2px; padding-top: 8px; }
-.side-actions { display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
-.side-actions button { width: 100%; padding: 7px 14px; font-size: 13px; border-radius: 7px; }
-
-.chip {
-  display: flex; align-items: center; gap: 6px;
-  padding: 4px 11px; border-radius: 20px;
-  background: var(--bg-3); border: 1px solid var(--border);
+/* 底部状态条 */
+.statusbar {
+  flex-shrink: 0; height: 32px;
+  display: flex; align-items: center; gap: 8px;
+  padding: 0 10px;
+  background: var(--bg-2);
+  border-top: 1px solid var(--border);
   font-size: 12px; color: var(--text-2);
+  white-space: nowrap; overflow-x: auto; overflow-y: hidden;
+  scrollbar-width: none;
 }
-.chip.on { color: var(--green); border-color: var(--green-soft-border); background: var(--green-soft-bg); }
-.chip .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-.chip.rate { font-variant-numeric: tabular-nums; color: var(--text); }
-button.chip-btn { cursor: pointer; font: inherit; font-size: 12px; transition: background .15s, border-color .15s, color .15s; }
-button.chip-btn:hover { background: var(--hover-bg); border-color: var(--border-hover); color: var(--text); }
-.chip-btn .chev { color: var(--text-2); font-size: 13px; line-height: 1; }
+.statusbar::-webkit-scrollbar { display: none; }
+.sb-btn {
+  display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+  height: 22px; padding: 0 7px;
+  background: transparent; border: 1px solid transparent; border-radius: 5px;
+  color: var(--text-2); font-size: 12px; line-height: 1;
+}
+.sb-btn:hover { background: var(--hover-bg); border-color: transparent; color: var(--text); }
+.sb-btn.danger { color: var(--danger-text); border-color: var(--border); }
+.sb-btn.danger:hover { background: var(--danger-hover-bg); border-color: var(--danger-hover-border); color: var(--danger-text); }
+.sb-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.sb-btn.primary:hover { background: var(--accent-2); border-color: var(--accent-2); color: #fff; }
+.sb-ver { font-variant-numeric: tabular-nums; }
+.sb-sep { width: 1px; height: 14px; background: var(--border); flex-shrink: 0; }
+.sb-status {
+  display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
+  height: 22px; padding: 0 9px; border-radius: 11px;
+  background: var(--bg-3); border: 1px solid var(--border);
+}
+.sb-status .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.sb-status.on { color: var(--green); border-color: var(--green-soft-border); background: var(--green-soft-bg); }
+.sb-rates { display: inline-flex; gap: 10px; flex-shrink: 0; color: var(--text); font-variant-numeric: tabular-nums; }
+.sb-spacer { flex: 1; min-width: 8px; }
+.sb-kv { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.sb-kv i { font-style: normal; color: var(--text-2); }
+.sb-kv b { font-weight: 500; color: var(--text); font-variant-numeric: tabular-nums; }
+.sidebar-foot {
+  margin-top: auto;
+  display: flex; flex-direction: column; gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.side-proxy { width: 100%; height: 32px; padding: 0 10px; border-radius: 8px; font-size: 13px; font-weight: 500; }
+.side-git {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  font-size: 12px; color: var(--text-2); cursor: pointer;
+}
+.side-git .switch { width: 32px; height: 18px; flex-shrink: 0; }
+.side-git .switch::after { width: 12px; height: 12px; }
+.side-git .switch:checked::after { transform: translateX(14px); }
+.side-row { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.side-conn {
+  flex: 1; min-width: 0; height: 28px; padding: 0 8px;
+  display: inline-flex; align-items: center; gap: 4px;
+  border-radius: 7px; font-size: 12px; white-space: nowrap;
+}
+.side-conn i { font-size: 13px; }
+.side-conn.active { color: var(--accent); border-color: var(--accent-border-soft); background: var(--accent-soft); }
+.side-conn .chev { font-size: 14px; line-height: 1; color: var(--text-2); }
+.side-theme {
+  width: 28px; height: 28px; padding: 0; flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 7px; font-size: 15px;
+}
 
 /* 布局 */
 .sidebar {
-  width: 230px; flex-shrink: 0;
-  padding: 14px 12px;
+  width: 176px; flex-shrink: 0;
+  padding: 14px 10px;
   border-right: 1px solid var(--border);
   display: flex; flex-direction: column; gap: 12px;
   overflow: hidden;
 }
-.side-foot {
-  margin-top: auto; padding: 6px 4px; font-size: 12px; color: var(--text-2);
-  font-variant-numeric: tabular-nums; cursor: pointer; border-radius: 6px;
-}
-.side-foot:hover { color: var(--accent); }
 /* 关于页 */
 .about-hero { display: flex; align-items: center; gap: 16px; }
 .about-logo { width: 64px; height: 64px; flex-shrink: 0; }
@@ -1620,27 +1688,18 @@ button.chip-btn:hover { background: var(--hover-bg); border-color: var(--border-
 .about-row > b { font-weight: 500; }
 .about-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; user-select: text; }
 .about-links { display: flex; gap: 8px; flex-wrap: wrap; }
-/* 规则页 */
-.rule-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-.rule-mode {
-  display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
-  padding: 12px 14px; text-align: left; background: var(--bg-2);
-  border: 1px solid var(--border); border-radius: var(--radius);
+/* 路由模式切换 */
+.mode-seg {
+  display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0;
+  padding: 2px; border-radius: 7px;
+  background: var(--bg-3); border: 1px solid var(--border);
 }
-.rule-mode:hover { border-color: var(--border-hover); background: var(--bg-3); }
-.rule-mode.active { border-color: var(--accent); background: var(--accent-soft); }
-.rule-mode.active b { color: var(--accent); }
-.rule-mode b { font-weight: 600; font-size: 13px; }
-.rule-mode span { font-size: 12px; color: var(--text-2); line-height: 1.5; }
-/* 右侧信息栏 */
-.rightbar {
-  width: 230px; flex-shrink: 0;
-  padding: 14px 12px;
-  border-left: 1px solid var(--border);
-  display: flex; flex-direction: column; gap: 12px;
-  overflow-y: auto;
+.mode-seg button {
+  padding: 2px 10px; font-size: 12px; line-height: 1.5; border-radius: 5px;
+  background: transparent; border: 1px solid transparent; color: var(--text-2);
 }
-.rightbar .side-card { flex-shrink: 0; }
+.mode-seg button:hover { background: transparent; border-color: transparent; color: var(--text); }
+.mode-seg button.active { background: var(--accent-soft); border-color: var(--accent-border-soft); color: var(--accent); font-weight: 600; }
 .nav { display: flex; flex-direction: column; gap: 4px; }
 .nav-item {
   display: flex; align-items: center; justify-content: space-between;
@@ -1658,12 +1717,6 @@ button.chip-btn:hover { background: var(--hover-bg); border-color: var(--border-
 }
 .nav-item.active .badge { background: var(--accent-soft-strong); color: var(--accent); }
 
-.side-card { background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; }
-.side-title { font-size: 12px; color: var(--text-2); margin-bottom: 8px; }
-.kv { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; font-size: 12px; }
-.kv span { color: var(--text-2); flex-shrink: 0; }
-.kv b { font-weight: 500; text-align: right; word-break: break-all; }
-.switch-row { display: flex; align-items: center; justify-content: space-between; }
 .switch {
   appearance: none; width: 38px; height: 21px; border-radius: 12px;
   background: var(--bg-3); border: 1px solid var(--border); position: relative; cursor: pointer;
@@ -1751,14 +1804,24 @@ button.toggle.on { color: var(--accent); border-color: var(--accent-border-soft)
 /* 搜索与筛选 */
 .tool-select.narrow { width: 124px; }
 .search-input { width: 170px; padding: 4px 9px; font-size: 12px; border-radius: 5px; }
-.filter-row { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
-.fchips { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
-.fchips.proto { padding-top: 5px; border-top: 1px dashed var(--border); }
+.nodes-body { flex: 1; min-height: 0; display: flex; gap: 12px; }
+.filter-col {
+  width: 156px; flex-shrink: 0;
+  display: flex; flex-direction: column; gap: 10px;
+  overflow-y: auto; padding-right: 8px;
+  border-right: 1px solid var(--border);
+}
+.nodes-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.fchips { display: flex; flex-direction: column; gap: 4px; align-items: stretch; }
+.fchips-title { font-size: 11px; color: var(--text-2); padding: 0 3px 2px; }
+.fchips.proto { padding-top: 8px; border-top: 1px dashed var(--border); }
 .fchip {
-  display: inline-flex; align-items: center; gap: 4px;
-  padding: 2px 8px; font-size: 12px; line-height: 1.5; border-radius: 20px;
+  display: flex; align-items: center; gap: 4px;
+  padding: 4px 9px; font-size: 12px; line-height: 1.4; border-radius: 7px;
+  text-align: left; white-space: nowrap;
   background: var(--bg-2); border: 1px solid var(--border); color: var(--text-2);
 }
+.fchip i { margin-left: auto; }
 .fchip:hover { background: var(--hover-bg); border-color: var(--border-hover); color: var(--text); }
 .fchip i { font-style: normal; font-size: 11px; color: var(--text-2); opacity: .8; font-variant-numeric: tabular-nums; }
 .fchip.active { background: var(--accent-soft); border-color: var(--accent-border-soft); color: var(--accent); font-weight: 600; }
@@ -1788,7 +1851,7 @@ button.toggle.on { color: var(--accent); border-color: var(--accent-border-soft)
 .group-best.mid { color: var(--yellow); }
 .group-best.slow { color: var(--orange); }
 .group-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
 .g-node {
@@ -1832,8 +1895,11 @@ button.toggle.on { color: var(--accent); border-color: var(--accent-border-soft)
 .options-row { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
 .check { display: flex; align-items: center; gap: 7px; font-size: 13px; cursor: pointer; }
 .check input { width: auto; }
-.source-row { display: flex; align-items: center; justify-content: space-between; padding: 8px 0; border-top: 1px solid var(--border); }
+.source-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); }
 .source-row:first-of-type { border-top: none; }
+.source-info { flex: 1; min-width: 0; }
+.source-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: text; }
+.source-rename-input { max-width: 360px; padding: 4px 8px; font-size: 14px; border-radius: 5px; }
 
 /* 日志 */
 .log-box {
@@ -1863,7 +1929,6 @@ button.toggle.on { color: var(--accent); border-color: var(--accent-border-soft)
   display: flex; flex-direction: column;
 }
 .modal.wide { width: 780px; }
-.modal.xl { width: 960px; max-width: calc(100vw - 40px); height: calc(100vh - 80px); }
 .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--border); font-weight: 600; }
 .modal-body { padding: 16px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
 .modal-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 18px; border-top: 1px solid var(--border); }
@@ -1873,7 +1938,7 @@ button.toggle.on { color: var(--accent); border-color: var(--accent-border-soft)
 .conn-head-count { font-size: 12px; font-weight: 400; color: var(--text-2); }
 .conn-tabs {
   display: flex; align-items: center; gap: 4px; flex-shrink: 0;
-  padding: 8px 18px; border-bottom: 1px solid var(--border);
+  padding: 0 0 10px; border-bottom: 1px solid var(--border);
 }
 .conn-tab {
   display: flex; align-items: center; gap: 6px;
@@ -1887,7 +1952,11 @@ button.toggle.on { color: var(--accent); border-color: var(--accent-border-soft)
   background: var(--bg-3); color: var(--text-2); font-variant-numeric: tabular-nums;
 }
 .conn-tab.active .conn-tab-badge { background: var(--accent-soft-strong); color: var(--accent); }
-.conn-body { padding-top: 10px; gap: 6px; }
+.conn-body {
+  flex: 1; min-height: 0; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 0 2px 2px 0;
+}
 .conn-empty { padding: 40px 0; text-align: center; font-size: 13px; }
 .conn-row {
   border: 1px solid var(--border); border-radius: 8px;
@@ -1932,20 +2001,10 @@ button.toggle.on { color: var(--accent); border-color: var(--accent-border-soft)
 .cd-item > span { font-size: 11px; color: var(--text-2); }
 .cd-item > b { font-weight: 500; font-size: 12px; word-break: break-all; }
 .cd-item > b.mono { font-family: "Cascadia Mono", Consolas, monospace; font-size: 11.5px; }
-.config-box {
-  flex: 1; min-height: 0; overflow: auto;
-  background: var(--log-bg); border: 1px solid var(--border); border-radius: var(--radius);
-  padding: 12px 14px;
-}
-.config-pre {
-  margin: 0; white-space: pre-wrap; word-break: break-all;
-  font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px;
-  color: var(--pre-text); user-select: text;
-}
 
 /* Toast */
 .toast {
-  position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
+  position: fixed; left: 50%; bottom: 44px; transform: translateX(-50%);
   padding: 9px 20px; border-radius: 8px; z-index: 99;
   background: var(--bg-3); border: 1px solid var(--border);
   box-shadow: 0 8px 24px var(--shadow); font-size: 13px;

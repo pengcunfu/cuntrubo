@@ -44,8 +44,8 @@ func main() {
 			},
 		},
 		Title:     "cuntrubo",
-		Width:     1160,
-		Height:    660,
+		Width:     960,
+		Height:    680,
 		MinWidth:  900,
 		MinHeight: 540,
 		AssetServer: &assetserver.Options{
